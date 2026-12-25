@@ -134,6 +134,9 @@ export async function getTokenForAccount(account, tokenCache, onInvalid, onSave)
         // Extract from database
         const dbPath = account.dbPath || ANTIGRAVITY_DB_PATH;
         const authData = getAuthStatus(dbPath);
+        if (!authData?.apiKey) {
+            throw new Error(`No API key found in database for ${account.email}`);
+        }
         token = authData.apiKey;
     } else {
         throw new Error(`Invalid or incomplete credential source for ${account.email}: ${account.source}`);

@@ -401,6 +401,7 @@ export function startCallbackServer(expectedState, timeoutMs = 120000) {
                     subtitle: `OAuth error: ${error}`,
                     hint: 'Please return to terminal and try again.'
                 }));
+                clearTimeout(timeoutId);
                 server.close();
                 reject(new Error(`OAuth error: ${error}`));
                 return;
@@ -412,10 +413,8 @@ export function startCallbackServer(expectedState, timeoutMs = 120000) {
                     success: false,
                     title: 'Security Verification Failed',
                     subtitle: 'State mismatch detected (possible CSRF attack).',
-                    hint: 'Please initiate a fresh login from terminal.'
+                    hint: 'Please use the latest login URL from your terminal.'
                 }));
-                server.close();
-                reject(new Error('State mismatch'));
                 return;
             }
 
@@ -427,8 +426,6 @@ export function startCallbackServer(expectedState, timeoutMs = 120000) {
                     subtitle: 'No authorization code received from Google.',
                     hint: 'Please ensure permissions are granted and try again.'
                 }));
-                server.close();
-                reject(new Error('No authorization code'));
                 return;
             }
 
@@ -441,6 +438,7 @@ export function startCallbackServer(expectedState, timeoutMs = 120000) {
                 hint: 'Credentials saved securely. You can now return to your terminal.'
             }));
 
+            clearTimeout(timeoutId);
             server.close();
             resolve(code);
         });
@@ -706,9 +704,9 @@ export async function discoverProjectId(accessToken) {
  * @param {string} verifier - PKCE code verifier
  * @returns {Promise<{email: string, refreshToken: string, accessToken: string, projectId: string|null}>} Complete account info
  */
-export async function completeOAuthFlow(code, verifier) {
+export async function completeOAuthFlow(code, verifier, customRedirectUri = null) {
     // Exchange code for tokens
-    const tokens = await exchangeCode(code, verifier);
+    const tokens = await exchangeCode(code, verifier, customRedirectUri);
 
     // Get user email
     const email = await getUserEmail(tokens.accessToken);

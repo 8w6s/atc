@@ -786,7 +786,7 @@ app.get('/account-limits', async (req, res) => {
         // Build response data
         const responseData = {
             timestamp: new Date().toLocaleString(),
-            totalAccounts: allAccounts.length,
+            totalAccounts: accountStatus.accounts.length,
             models: sortedModels,
             modelConfig: config.modelMapping || {},
             globalQuotaThreshold: config.globalQuotaThreshold || 0,

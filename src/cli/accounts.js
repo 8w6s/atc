@@ -261,8 +261,7 @@ async function addAccountNoBrowser(existingAccounts, rl) {
 
         // Validate state if present
         if (extractedState && extractedState !== state) {
-            console.log('\n⚠ State mismatch detected. This could indicate a security issue.');
-            console.log('Proceeding anyway as this is manual mode...');
+            throw new Error('State mismatch detected. Aborting login for security reasons.');
         }
 
         console.log('\nExchanging authorization code for tokens...');

@@ -59,10 +59,9 @@ export async function loadAccounts(configPath = ACCOUNT_CONFIG_PATH) {
             ...acc,
             lastUsed: acc.lastUsed || null,
             enabled: acc.enabled !== false, // Default to true if not specified
-            // Reset invalid flag on startup - give accounts a fresh chance
-            // EXCEPT accounts with a verifyUrl — those need user intervention
-            isInvalid: acc.verifyUrl ? (acc.isInvalid || false) : false,
-            invalidReason: acc.verifyUrl ? (acc.invalidReason || null) : null,
+            // Preserve invalid flag/reason across restarts so revoked/restricted accounts are not retried automatically
+            isInvalid: Boolean(acc.isInvalid),
+            invalidReason: acc.invalidReason || null,
             verifyUrl: acc.verifyUrl || null,
             modelRateLimits: acc.modelRateLimits || {},
             // New fields for subscription and quota tracking
@@ -189,7 +188,7 @@ export async function saveAccounts(configPath, accounts, settings, activeIndex) 
          * retry briefly before falling back to an in-place write.
          */
         const tmpPath = `${configPath}.${process.pid}.${++tmpCounter}.tmp`;
-        await writeFile(tmpPath, json, 'utf-8');
+        await writeFile(tmpPath, json, { encoding: 'utf-8', mode: 0o600 });
         let renamed = false;
         let lastRenameErr = null;
         for (let attempt = 1; attempt <= 4; attempt++) {
