@@ -1,0 +1,21 @@
+[Unit]
+Description=ATC Proxy Daemon (Antigravity to Claude)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=NODE_ENV=production
+Environment=ATC_HOST=127.0.0.1
+Environment=ATC_PORT=43128
+Environment=ATC_OAUTH_HOST=127.0.0.1
+WorkingDirectory=%h/atc
+ExecStart=/usr/bin/env node src/index.js
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=default.target
