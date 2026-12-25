@@ -153,7 +153,7 @@ atc desktop launch
 
 ## Outbound Proxy IP Pool
 
-To eliminate bulk Google account suspension caused by multiple accounts issuing requests from a single residential or datacenter IP cluster, `atc` v1.0.2 includes an Outbound Proxy IP Pool engine:
+To eliminate bulk Google account suspension caused by multiple accounts issuing requests from a single residential or datacenter IP cluster, `atc` v1.0.1 includes an Outbound Proxy IP Pool engine:
 
 - **Sticky-per-Account (Default & Safest)**: Permanently pins each Google account to a consistent proxy IP, preventing anomalous multi-IP hopping that triggers automated Google Cloud Code security challenges.
 - **Round-Robin & Random**: Distributes requests evenly across forward proxies for high-throughput subagent bursts.

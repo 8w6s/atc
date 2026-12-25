@@ -97,6 +97,44 @@ app.use(cors({
 }));
 app.use(express.json({ limit: REQUEST_BODY_LIMIT }));
 
+// Per-session UUID bindings: uuid -> { uuid, accountIndex, accountEmail, claudeSessionId, cwd, createdAt, lastSeenAt }
+const sessionBindings = new Map();
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const sessionCleanupTimer = setInterval(() => {
+    const cutoff = Date.now() - SESSION_TTL_MS;
+    for (const [uuid, binding] of sessionBindings.entries()) {
+        if (Date.parse(binding.lastSeenAt) < cutoff) {
+            sessionBindings.delete(uuid);
+        }
+    }
+}, 30 * 60 * 1000);
+if (typeof sessionCleanupTimer.unref === 'function') {
+    sessionCleanupTimer.unref();
+}
+
+// Rewrite /s/:uuid/... -> /... and attach bound session metadata
+app.use((req, res, next) => {
+    const match = req.url.match(/^\/s\/([a-zA-Z0-9_-]+)(\/.*)?$/);
+    if (!match) return next();
+
+    const [, uuid, rest] = match;
+    const binding = sessionBindings.get(uuid);
+    if (!binding) {
+        return res.status(404).json({
+            type: 'error',
+            error: {
+                type: 'not_found_error',
+                message: `Unknown session UUID: ${uuid}`
+            }
+        });
+    }
+
+    binding.lastSeenAt = new Date().toISOString();
+    req.atcSession = binding;
+    req.url = rest || '/';
+    next();
+});
+
 // API Key authentication middleware for /v1/* endpoints
 app.use('/v1', (req, res, next) => {
     // Skip validation only outside production or when explicitly opted out
@@ -172,9 +210,56 @@ app.use([
     '/account-limits',
     '/api/telemetry',
     '/api/stats',
+    '/api/sessions',
     '/refresh-token',
     '/test/clear-signature-cache'
 ], requireLocalControl);
+
+/**
+ * Per-session UUID binding endpoints
+ */
+app.get('/api/sessions', (req, res) => {
+    res.json({
+        status: 'ok',
+        sessions: Array.from(sessionBindings.values())
+    });
+});
+
+app.post('/api/sessions', (req, res) => {
+    const { uuid, accountIndex, accountEmail } = req.body || {};
+    if (!uuid || typeof uuid !== 'string' || !/^[a-zA-Z0-9_-]{8,128}$/.test(uuid)) {
+        return res.status(400).json({ status: 'error', error: 'Invalid or missing session uuid' });
+    }
+    const now = new Date().toISOString();
+    const binding = {
+        uuid,
+        accountIndex: Number.isInteger(accountIndex) ? accountIndex : null,
+        accountEmail: typeof accountEmail === 'string' ? accountEmail : null,
+        claudeSessionId: null,
+        cwd: null,
+        createdAt: now,
+        lastSeenAt: now
+    };
+    sessionBindings.set(uuid, binding);
+    res.status(201).json({ status: 'ok', session: binding });
+});
+
+app.post('/api/sessions/:uuid/bind', (req, res) => {
+    const binding = sessionBindings.get(req.params.uuid);
+    if (!binding) {
+        return res.status(404).json({ status: 'error', error: 'Session UUID not found' });
+    }
+    const { claudeSessionId, cwd } = req.body || {};
+    if (typeof claudeSessionId === 'string') binding.claudeSessionId = claudeSessionId;
+    if (typeof cwd === 'string') binding.cwd = cwd;
+    binding.lastSeenAt = new Date().toISOString();
+    res.json({ status: 'ok', session: binding });
+});
+
+app.delete('/api/sessions/:uuid', (req, res) => {
+    const deleted = sessionBindings.delete(req.params.uuid);
+    res.json({ status: 'ok', deleted });
+});
 
 /**
  * Silent handler for Claude Code CLI root POST requests

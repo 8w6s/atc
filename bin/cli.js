@@ -4,6 +4,7 @@ import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import { readFileSync, writeFileSync, existsSync, unlinkSync, mkdirSync, openSync } from 'fs';
 import { spawn, exec } from 'child_process';
+import { randomUUID } from 'crypto';
 import { logger } from '../src/utils/logger.js';
 if (!process.argv.includes('--log')) {
   logger.info = () => {};
@@ -1103,6 +1104,202 @@ async function main() {
 
   // Handle commands
     switch (command) {
+    case '--claude': {
+      const target = args[1];
+      if (!target) {
+        console.error(`${c.red}Usage: atc --claude <account-index|email> [claude args...]${c.reset}`);
+        process.exit(1);
+      }
+
+      const accountsPath = join(CONFIG_DIR, 'accounts.json');
+      if (!existsSync(accountsPath)) {
+        console.error(`${c.red}No accounts found at ${accountsPath}${c.reset}`);
+        process.exit(1);
+      }
+
+      const raw = JSON.parse(readFileSync(accountsPath, 'utf-8'));
+      const accounts = Array.isArray(raw) ? raw : (raw.accounts || []);
+      let accountIndex = null;
+      let account = null;
+
+      if (/^\d+$/.test(target)) {
+        const idx = parseInt(target, 10) - 1;
+        if (idx >= 0 && idx < accounts.length) {
+          accountIndex = idx + 1;
+          account = accounts[idx];
+        }
+      } else {
+        const idx = accounts.findIndex(a => a.email === target);
+        if (idx !== -1) {
+          accountIndex = idx + 1;
+          account = accounts[idx];
+        }
+      }
+
+      if (!account) {
+        console.error(`${c.red}Account not found: ${target}${c.reset}`);
+        process.exit(1);
+      }
+
+      const port = parseInt(process.env.ATC_PORT || '43128', 10);
+      const baseUrl = `http://127.0.0.1:${port}`;
+      const uuid = randomUUID();
+
+      try {
+        const regRes = await fetch(`${baseUrl}/api/sessions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            uuid,
+            accountIndex,
+            accountEmail: account.email
+          })
+        });
+        if (!regRes.ok) {
+          throw new Error(`HTTP ${regRes.status}`);
+        }
+      } catch (err) {
+        console.error(`${c.red}Failed to register session with atc daemon at ${baseUrl}: ${err.message}${c.reset}`);
+        console.error(`${c.dim}Make sure the daemon is running (atc start).${c.reset}`);
+        process.exit(1);
+      }
+
+      const claudeArgs = args.slice(2);
+      const sessionEnv = {
+        ...process.env,
+        ANTHROPIC_BASE_URL: `${baseUrl}/s/${uuid}`,
+        ATC_SESSION_UUID: uuid
+      };
+
+      const child = spawn('claude', claudeArgs, {
+        env: sessionEnv,
+        stdio: 'inherit',
+        shell: process.platform === 'win32'
+      });
+
+      child.on('exit', async (code) => {
+        try {
+          await fetch(`${baseUrl}/api/sessions/${uuid}`, { method: 'DELETE' });
+        } catch {}
+        process.exit(code ?? 0);
+      });
+      child.on('error', async (err) => {
+        console.error(`${c.red}Failed to launch claude: ${err.message}${c.reset}`);
+        try {
+          await fetch(`${baseUrl}/api/sessions/${uuid}`, { method: 'DELETE' });
+        } catch {}
+        process.exit(1);
+      });
+      return;
+    }
+
+    case 'session': {
+      const sub = args[1];
+      if (sub === 'bind') {
+        const uuid = process.env.ATC_SESSION_UUID;
+        if (!uuid) {
+          process.exit(0);
+        }
+        let stdinData = '';
+        for await (const chunk of process.stdin) {
+          stdinData += chunk;
+        }
+        let payload = {};
+        try {
+          payload = stdinData ? JSON.parse(stdinData) : {};
+        } catch {}
+        const port = parseInt(process.env.ATC_PORT || '43128', 10);
+        try {
+          await fetch(`http://127.0.0.1:${port}/api/sessions/${uuid}/bind`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              claudeSessionId: payload.session_id || null,
+              cwd: payload.cwd || process.cwd()
+            })
+          });
+        } catch {}
+        process.exit(0);
+      }
+      console.error(`${c.red}Usage: atc session bind${c.reset}`);
+      process.exit(1);
+    }
+
+    case 'sessions': {
+      const port = parseInt(process.env.ATC_PORT || '43128', 10);
+      const baseUrl = `http://127.0.0.1:${port}`;
+      try {
+        const res = await fetch(`${baseUrl}/api/sessions`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const sessions = data.sessions || [];
+        if (sessions.length === 0) {
+          console.log(`${c.dim}No active sessions.${c.reset}`);
+        } else {
+          for (const s of sessions) {
+            const acc = s.accountIndex ? `#${s.accountIndex} (${s.accountEmail || 'unknown'})` : (s.accountEmail || 'unassigned');
+            const cwd = s.cwd ? `  cwd=${s.cwd}` : '';
+            console.log(`${c.cyan}${s.uuid}${c.reset}  ${acc}  lastSeen=${s.lastSeenAt}${cwd}`);
+          }
+        }
+      } catch (err) {
+        console.error(`${c.red}Failed to query sessions at ${baseUrl}: ${err.message}${c.reset}`);
+        process.exit(1);
+      }
+      break;
+    }
+
+    case 'service': {
+      if (process.platform !== 'linux') {
+        console.error(`${c.yellow}systemd user service commands are only supported on Linux.${c.reset}`);
+        process.exit(1);
+      }
+      const sub = args[1] || 'status';
+      const repoRoot = join(__dirname, '..');
+      const unitSrc = join(repoRoot, 'deploy', 'systemd', 'atc.service');
+      const unitDir = join(process.env.XDG_CONFIG_HOME || join(process.env.HOME || '', '.config'), 'systemd', 'user');
+      const unitDst = join(unitDir, 'atc.service');
+
+      const runSysctl = (ctlArgs) => new Promise((resolve) => {
+        const child = spawn('systemctl', ['--user', ...ctlArgs], { stdio: 'inherit' });
+        child.on('exit', (code) => resolve(code ?? 0));
+        child.on('error', (err) => {
+          console.error(`${c.red}systemctl error: ${err.message}${c.reset}`);
+          resolve(1);
+        });
+      });
+
+      if (sub === 'install') {
+        if (!existsSync(unitSrc)) {
+          console.error(`${c.red}Service template not found: ${unitSrc}${c.reset}`);
+          process.exit(1);
+        }
+        mkdirSync(unitDir, { recursive: true });
+        const template = readFileSync(unitSrc, 'utf-8')
+          .replace(/^WorkingDirectory=.*$/m, `WorkingDirectory=${repoRoot}`);
+        writeFileSync(unitDst, template, 'utf-8');
+        console.log(`${c.green}Installed systemd user unit to ${unitDst}${c.reset}`);
+        await runSysctl(['daemon-reload']);
+        await runSysctl(['enable', '--now', 'atc']);
+        break;
+      }
+      if (sub === 'status') {
+        const code = await runSysctl(['status', 'atc']);
+        process.exit(code);
+      }
+      if (sub === 'remove' || sub === 'uninstall') {
+        await runSysctl(['disable', '--now', 'atc']);
+        if (existsSync(unitDst)) {
+          unlinkSync(unitDst);
+          console.log(`${c.green}Removed ${unitDst}${c.reset}`);
+        }
+        await runSysctl(['daemon-reload']);
+        break;
+      }
+      console.error(`${c.red}Usage: atc service <install|status|remove>${c.reset}`);
+      process.exit(1);
+    }
+
     case 'start':
       await startServer();
       break;
