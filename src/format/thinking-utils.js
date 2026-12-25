@@ -119,16 +119,26 @@ export function cleanCacheControl(messages) {
  * @returns {boolean} True if the part is a thinking block
  */
 function isThinkingPart(part) {
+    if (!part || typeof part !== 'object') return false;
     return part.type === 'thinking' ||
         part.type === 'redacted_thinking' ||
         part.thinking !== undefined ||
         part.thought === true;
 }
 
+function isRedactedThinking(part) {
+    return !!part && typeof part === 'object'
+        && part.type === 'redacted_thinking' && part.data !== undefined;
+}
+
 /**
  * Check if a thinking part has a valid signature (>= MIN_SIGNATURE_LENGTH chars)
  */
 function hasValidSignature(part) {
+    if (!part || typeof part !== 'object') return false;
+    // Redacted thinking carries its encrypted payload in `data`; it is a
+    // complete, valid block and must never be treated as "unsigned".
+    if (isRedactedThinking(part)) return true;
     const signature = part.thought === true ? part.thoughtSignature : part.signature;
     return typeof signature === 'string' && signature.length >= MIN_SIGNATURE_LENGTH;
 }
@@ -140,10 +150,11 @@ function hasValidSignature(part) {
  * @returns {boolean} True if any tool_use has thoughtSignature (Gemini pattern)
  */
 export function hasGeminiHistory(messages) {
+    if (!Array.isArray(messages)) return false;
     return messages.some(msg =>
-        Array.isArray(msg.content) &&
+        msg && Array.isArray(msg.content) &&
         msg.content.some(block =>
-            block.type === 'tool_use' && block.thoughtSignature !== undefined
+            block && block.type === 'tool_use' && block.thoughtSignature !== undefined
         )
     );
 }
@@ -155,8 +166,9 @@ export function hasGeminiHistory(messages) {
  * @returns {boolean} True if any assistant message has unsigned thinking blocks
  */
 export function hasUnsignedThinkingBlocks(messages) {
+    if (!Array.isArray(messages)) return false;
     return messages.some(msg => {
-        if (msg.role !== 'assistant' && msg.role !== 'model') return false;
+        if (!msg || (msg.role !== 'assistant' && msg.role !== 'model')) return false;
         if (!Array.isArray(msg.content)) return false;
         return msg.content.some(block =>
             isThinkingPart(block) && !hasValidSignature(block)
@@ -168,6 +180,10 @@ export function hasUnsignedThinkingBlocks(messages) {
  * Sanitize a thinking part by keeping only allowed fields
  */
 function sanitizeThinkingPart(part) {
+    if (part.type === 'redacted_thinking') {
+        return sanitizeAnthropicThinkingBlock(part);
+    }
+
     // Gemini-style thought blocks: { thought: true, text, thoughtSignature }
     if (part.thought === true) {
         const sanitized = { thought: true };
@@ -365,70 +381,38 @@ export function restoreThinkingSignatures(content) {
 }
 
 /**
- * Reorder content so that:
- * 1. Thinking blocks come first (required when thinking is enabled)
- * 2. Text blocks come in the middle (filtering out empty/useless ones)
- * 3. Tool_use blocks come at the end (required before tool_result)
+ * Sanitize assistant content blocks WITHOUT reordering them.
+ *
+ * Interleaved thinking order is meaningful (thinking -> tool_use ->
+ * thinking -> text ...); partitioning into thinking/text/tool_use
+ * buckets rewrote that history. Blocks keep their original relative
+ * order; only extra fields (cache_control etc.) are stripped and
+ * truly empty text blocks dropped. Whitespace-only text is preserved
+ * verbatim instead of vanishing into a '.' placeholder downstream.
+ * (Name kept for backward compatibility with existing callers.)
  *
  * @param {Array<Object>} content - Array of content blocks
- * @returns {Array<Object>} Reordered content array
+ * @returns {Array<Object>} Sanitized content array, original order
  */
 export function reorderAssistantContent(content) {
     if (!Array.isArray(content)) return content;
 
-    // Even for single-element arrays, we need to sanitize thinking blocks
-    if (content.length === 1) {
-        const block = content[0];
-        if (block && (block.type === 'thinking' || block.type === 'redacted_thinking')) {
-            return [sanitizeAnthropicThinkingBlock(block)];
-        }
-        return content;
-    }
-
-    const thinkingBlocks = [];
-    const textBlocks = [];
-    const toolUseBlocks = [];
-    let droppedEmptyBlocks = 0;
-
+    const result = [];
     for (const block of content) {
-        if (!block) continue;
-
+        if (!block || typeof block !== 'object') continue;
         if (block.type === 'thinking' || block.type === 'redacted_thinking') {
-            // Sanitize thinking blocks to remove cache_control and other extra fields
-            thinkingBlocks.push(sanitizeAnthropicThinkingBlock(block));
+            result.push(sanitizeAnthropicThinkingBlock(block));
         } else if (block.type === 'tool_use') {
-            // Sanitize tool_use blocks to remove cache_control and other extra fields
-            toolUseBlocks.push(sanitizeToolUseBlock(block));
+            result.push(sanitizeToolUseBlock(block));
         } else if (block.type === 'text') {
-            // Only keep text blocks with meaningful content
-            if (block.text && block.text.trim().length > 0) {
-                // Sanitize text blocks to remove cache_control and other extra fields
-                textBlocks.push(sanitizeTextBlock(block));
-            } else {
-                droppedEmptyBlocks++;
+            if (typeof block.text === 'string' && block.text.length > 0) {
+                result.push(sanitizeTextBlock(block));
             }
         } else {
-            // Other block types go in the text position
-            textBlocks.push(block);
+            result.push(block);
         }
     }
-
-    if (droppedEmptyBlocks > 0) {
-        logger.debug(`[ThinkingUtils] Dropped ${droppedEmptyBlocks} empty text block(s)`);
-    }
-
-    const reordered = [...thinkingBlocks, ...textBlocks, ...toolUseBlocks];
-
-    // Log only if actual reordering happened (not just filtering)
-    if (reordered.length === content.length) {
-        const originalOrder = content.map(b => b?.type || 'unknown').join(',');
-        const newOrder = reordered.map(b => b?.type || 'unknown').join(',');
-        if (originalOrder !== newOrder) {
-            logger.debug('[ThinkingUtils] Reordered assistant content');
-        }
-    }
-
-    return reordered;
+    return result;
 }
 
 // ============================================================================
@@ -444,7 +428,7 @@ export function reorderAssistantContent(content) {
  * @returns {boolean} True if message has valid signed thinking blocks
  */
 function messageHasValidThinking(message) {
-    const content = message.content || message.parts || [];
+    const content = message?.content || message?.parts || [];
     if (!Array.isArray(content)) return false;
     return content.some(block => {
         if (block && (block.type === 'tool_use' || block.functionCall)) {
@@ -453,6 +437,7 @@ function messageHasValidThinking(message) {
             return false;
         }
         if (!isThinkingPart(block)) return false;
+        if (isRedactedThinking(block)) return true;
         // Check for valid signature (Anthropic style)
         if (block.signature && block.signature.length >= MIN_SIGNATURE_LENGTH) return true;
         // Check for thoughtSignature (Gemini style on functionCall)
@@ -462,28 +447,15 @@ function messageHasValidThinking(message) {
 }
 
 /**
- * Check if a message has tool_use blocks
- * @param {Object} message - Message to check
- * @returns {boolean} True if message has tool_use blocks
- */
-function messageHasToolUse(message) {
-    const content = message.content || message.parts || [];
-    if (!Array.isArray(content)) return false;
-    return content.some(block =>
-        block.type === 'tool_use' || block.functionCall
-    );
-}
-
-/**
  * Check if a message has tool_result blocks
  * @param {Object} message - Message to check
  * @returns {boolean} True if message has tool_result blocks
  */
 function messageHasToolResult(message) {
-    const content = message.content || message.parts || [];
+    const content = message?.content || message?.parts || [];
     if (!Array.isArray(content)) return false;
     return content.some(block =>
-        block.type === 'tool_result' || block.functionResponse
+        block && (block.type === 'tool_result' || block.functionResponse)
     );
 }
 
@@ -493,94 +465,104 @@ function messageHasToolResult(message) {
  * @returns {boolean} True if message is plain user text
  */
 function isPlainUserMessage(message) {
-    if (message.role !== 'user') return false;
-    const content = message.content || message.parts || [];
+    if (!message || message.role !== 'user') return false;
+    const content = message.content ?? message.parts ?? [];
     if (!Array.isArray(content)) return typeof content === 'string';
-    // Check if it has tool_result blocks
-    return !content.some(block =>
-        block.type === 'tool_result' || block.functionResponse
+    if (content.length === 0) return false;
+    // Plain = carries an actual user instruction, not only tool results.
+    // A message mixing tool_result + text still carries an instruction.
+    return content.some(block =>
+        block && block.type !== 'tool_result' && !block.functionResponse
     );
 }
 
 /**
  * Analyze conversation state to detect if we're in a corrupted state.
- * This includes:
- * 1. Tool loop: assistant has tool_use followed by tool_results (normal flow)
- * 2. Interrupted tool: assistant has tool_use followed by plain user message (interrupted)
- *
- * @param {Array<Object>} messages - Array of messages
- * @returns {Object} State object with inToolLoop, interruptedTool, turnHasThinking, etc.
+ * 1. Tool loop: assistant tool_use answered by tool_results
+ * 2. Interrupted/orphaned tool: some tool_use has no matching
+ *    tool_result but the conversation moved on (plain user message,
+ *    or other tool_results arrived) — upstream rejects orphaned
+ *    tool_use blocks, so they must be closed with an error result.
  */
 function analyzeConversationState(messages) {
-    if (!Array.isArray(messages) || messages.length === 0) {
-        return { inToolLoop: false, interruptedTool: false, turnHasThinking: false, toolResultCount: 0 };
-    }
+    const empty = {
+        inToolLoop: false, interruptedTool: false, orphanedToolUse: false,
+        turnHasThinking: false, toolResultCount: 0,
+        unansweredToolUses: [], hasPlainUserMessageAfter: false, lastAssistantIdx: -1
+    };
+    if (!Array.isArray(messages) || messages.length === 0) return empty;
 
-    // Find the last assistant message
     let lastAssistantIdx = -1;
     for (let i = messages.length - 1; i >= 0; i--) {
-        if (messages[i].role === 'assistant' || messages[i].role === 'model') {
+        if (messages[i] && (messages[i].role === 'assistant' || messages[i].role === 'model')) {
             lastAssistantIdx = i;
             break;
         }
     }
-
-    if (lastAssistantIdx === -1) {
-        return { inToolLoop: false, interruptedTool: false, turnHasThinking: false, toolResultCount: 0 };
-    }
+    if (lastAssistantIdx === -1) return empty;
 
     const lastAssistant = messages[lastAssistantIdx];
-    const hasToolUse = messageHasToolUse(lastAssistant);
-    const hasThinking = messageHasValidThinking(lastAssistant);
+    const assistantContent = Array.isArray(lastAssistant.content) ? lastAssistant.content : [];
+    const toolUses = assistantContent
+        .filter(block => block && (block.type === 'tool_use' || block.functionCall))
+        .map(block => ({
+            id: block.id || block.functionCall?.id || null,
+            name: block.name || block.functionCall?.name || null
+        }));
 
-    // Count trailing tool results after the assistant message
+    const answeredIds = new Set();
     let toolResultCount = 0;
     let hasPlainUserMessageAfter = false;
     for (let i = lastAssistantIdx + 1; i < messages.length; i++) {
-        if (messageHasToolResult(messages[i])) {
-            toolResultCount++;
-        }
-        if (isPlainUserMessage(messages[i])) {
-            hasPlainUserMessageAfter = true;
+        const msg = messages[i];
+        if (!msg || typeof msg !== 'object') continue;
+        if (messageHasToolResult(msg)) toolResultCount++;
+        if (isPlainUserMessage(msg)) hasPlainUserMessageAfter = true;
+        const content = Array.isArray(msg.content) ? msg.content : [];
+        for (const block of content) {
+            if (!block || typeof block !== 'object') continue;
+            const answeredId = block.tool_use_id || block.functionResponse?.id;
+            if (answeredId) answeredIds.add(answeredId);
         }
     }
 
-    // We're in a tool loop if: assistant has tool_use AND there are tool_results after
-    const inToolLoop = hasToolUse && toolResultCount > 0;
-
-    // We have an interrupted tool if: assistant has tool_use, NO tool_results,
-    // but there IS a plain user message after (user interrupted and sent new message)
-    const interruptedTool = hasToolUse && toolResultCount === 0 && hasPlainUserMessageAfter;
+    const unansweredToolUses = toolUses.filter(tu => !tu.id || !answeredIds.has(tu.id));
+    const answeredCount = toolUses.length - unansweredToolUses.length;
+    const inToolLoop = toolUses.length > 0 && toolResultCount > 0;
+    const interruptedTool = unansweredToolUses.length > 0 && hasPlainUserMessageAfter;
+    const orphanedToolUse = unansweredToolUses.length > 0
+        && (hasPlainUserMessageAfter || answeredCount > 0);
 
     return {
         inToolLoop,
         interruptedTool,
-        turnHasThinking: hasThinking,
+        orphanedToolUse,
+        turnHasThinking: messageHasValidThinking(lastAssistant),
         toolResultCount,
+        unansweredToolUses,
+        hasPlainUserMessageAfter,
         lastAssistantIdx
     };
 }
 
 /**
+ * True when the last assistant turn has tool_use blocks with no matching
+ * tool_result while the conversation moved on. Such orphans are invalid
+ * upstream regardless of thinking state.
+ */
+export function hasOrphanedToolUse(messages) {
+    return analyzeConversationState(messages).orphanedToolUse;
+}
+
+/**
  * Check if conversation needs thinking recovery.
- *
- * Recovery is only needed when:
- * 1. We're in a tool loop or have an interrupted tool, AND
- * 2. No valid thinking blocks exist in the current turn
- *
- * Cross-model signature compatibility is handled by stripInvalidThinkingBlocks
- * during recovery (not here).
- *
- * @param {Array<Object>} messages - Array of messages
- * @returns {boolean} True if thinking recovery is needed
+ * Recovery is needed when orphaned tool_use blocks must be closed, or
+ * when in a tool loop / interrupted tool without valid thinking.
  */
 export function needsThinkingRecovery(messages) {
     const state = analyzeConversationState(messages);
-
-    // Recovery is only needed in tool loops or interrupted tools
+    if (state.orphanedToolUse) return true;
     if (!state.inToolLoop && !state.interruptedTool) return false;
-
-    // Need recovery if no valid thinking blocks exist
     return !state.turnHasThinking;
 }
 
@@ -597,6 +579,7 @@ function stripInvalidThinkingBlocks(messages, targetFamily = null) {
     let strippedCount = 0;
 
     const result = messages.map(msg => {
+        if (!msg || typeof msg !== 'object') return msg;
         const content = msg.content || msg.parts;
         if (!Array.isArray(content)) return msg;
 
@@ -609,6 +592,9 @@ function stripInvalidThinkingBlocks(messages, targetFamily = null) {
                 strippedCount++;
                 return false;
             }
+
+            // Redacted thinking is preserved verbatim for every target.
+            if (isRedactedThinking(block)) return true;
 
             // Check family compatibility only for Gemini targets
             // Claude can validate its own signatures, so we don't drop for Claude
@@ -643,59 +629,96 @@ function stripInvalidThinkingBlocks(messages, targetFamily = null) {
 }
 
 /**
- * Close tool loop by injecting synthetic messages.
- * This allows the model to start a fresh turn when thinking is corrupted.
+ * Close tool loop / interrupted tools so upstream accepts the history.
  *
- * When thinking blocks are stripped (no valid signatures) and we're in the
- * middle of a tool loop OR have an interrupted tool, the conversation is in
- * a corrupted state. This function injects synthetic messages to close the
- * loop and allow the model to continue.
+ * - Unanswered tool_use blocks are closed with synthetic error
+ *   tool_results (never left orphaned). Tool_use blocks without an id
+ *   cannot be answered and are removed.
+ * - When the user already gave a real instruction after the tool
+ *   results, NO synthetic "[Continue]" is appended after it — that
+ *   would override the user's instruction. The synthetic
+ *   assistant+"[Continue]" pair is only used when the conversation
+ *   ends on tool results and thinking recovery requires a fresh turn.
  *
  * @param {Array<Object>} messages - Array of messages
  * @param {string} targetFamily - Target model family ('claude' or 'gemini')
- * @returns {Array<Object>} Modified messages with synthetic messages injected
+ * @returns {Array<Object>} Modified messages
  */
 export function closeToolLoopForThinking(messages, targetFamily = null) {
+    if (!Array.isArray(messages)) return messages;
     const state = analyzeConversationState(messages);
+    if (!state.inToolLoop && !state.interruptedTool && !state.orphanedToolUse) {
+        return messages;
+    }
 
-    // Handle neither tool loop nor interrupted tool
-    if (!state.inToolLoop && !state.interruptedTool) return messages;
-
-    // Strip only invalid/incompatible thinking blocks (keep valid ones)
     let modified = stripInvalidThinkingBlocks(messages, targetFamily);
 
-    if (state.interruptedTool) {
-        // For interrupted tools: just strip thinking and add a synthetic assistant message
-        // to acknowledge the interruption before the user's new message
+    // Remove id-less tool_use blocks from the last assistant message:
+    // no tool_result can ever reference them.
+    const idlessCount = state.unansweredToolUses.filter(tu => !tu.id).length;
+    if (idlessCount > 0) {
+        const idx = state.lastAssistantIdx;
+        const msg = modified[idx];
+        if (msg && Array.isArray(msg.content)) {
+            const kept = msg.content.filter(block =>
+                !(block && block.type === 'tool_use' && !block.id));
+            modified[idx] = {
+                ...msg,
+                content: kept.length > 0 ? kept : [{ type: 'text', text: '[Tool call was interrupted.]' }]
+            };
+        }
+    }
 
-        // Find where to insert the synthetic message (before the plain user message)
-        const insertIdx = state.lastAssistantIdx + 1;
-
-        // Insert synthetic assistant message acknowledging interruption
+    // Close every unanswered tool_use that has an id with an error result,
+    // inserted before the first plain user message that follows (so the
+    // user's real instruction stays last), or at the end otherwise.
+    const answerable = state.unansweredToolUses.filter(tu => tu.id);
+    if (answerable.length > 0) {
+        let insertIdx = modified.length;
+        for (let i = state.lastAssistantIdx + 1; i < modified.length; i++) {
+            if (isPlainUserMessage(modified[i])) { insertIdx = i; break; }
+        }
         modified.splice(insertIdx, 0, {
-            role: 'assistant',
-            content: [{ type: 'text', text: '[Tool call was interrupted.]' }]
+            role: 'user',
+            content: answerable.map(tu => ({
+                type: 'tool_result',
+                tool_use_id: tu.id,
+                content: 'Tool call was interrupted before a result was returned.',
+                is_error: true
+            }))
         });
+        if (state.hasPlainUserMessageAfter) {
+            // Keep role alternation before the user's real instruction.
+            modified.splice(insertIdx + 1, 0, {
+                role: 'assistant',
+                content: [{ type: 'text', text: '[Tool call was interrupted.]' }]
+            });
+        }
+        logger.debug('[ThinkingUtils] Closed orphaned tool_use block(s) with error tool_result');
+        if (state.hasPlainUserMessageAfter || state.turnHasThinking) {
+            // User instruction (or valid thinking) drives the next turn;
+            // do not append a synthetic "[Continue]" after it.
+            return modified;
+        }
+    } else if (state.hasPlainUserMessageAfter) {
+        return modified;
+    }
 
-        logger.debug('[ThinkingUtils] Applied thinking recovery for interrupted tool');
-    } else if (state.inToolLoop) {
-        // For tool loops: add synthetic messages to close the loop
+    if (state.inToolLoop && !state.turnHasThinking) {
+        // Conversation ends on tool results with corrupted thinking:
+        // close the turn and start fresh. There is no real user
+        // instruction after this point to override.
         const syntheticText = state.toolResultCount === 1
             ? '[Tool execution completed.]'
             : `[${state.toolResultCount} tool executions completed.]`;
-
-        // Inject synthetic model message to complete the turn
         modified.push({
             role: 'assistant',
             content: [{ type: 'text', text: syntheticText }]
         });
-
-        // Inject synthetic user message to start fresh
         modified.push({
             role: 'user',
             content: [{ type: 'text', text: '[Continue]' }]
         });
-
         logger.debug('[ThinkingUtils] Applied thinking recovery for tool loop');
     }
 

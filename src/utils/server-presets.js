@@ -10,12 +10,31 @@ import path from 'path';
 import os from 'os';
 import { logger } from './logger.js';
 import { DEFAULT_SERVER_PRESETS } from '../constants.js';
+import { atomicWriteFile } from './claude-config.js';
+
+function cloneJson(value) {
+    return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+}
+
+function isObject(item) {
+    return (item && typeof item === 'object' && !Array.isArray(item));
+}
+
+function invalidPresetsError(filePath, detail) {
+    const error = new Error(
+        `Refusing to overwrite ${filePath}: existing file is not valid JSON (${detail}). ` +
+        'Fix or remove the file manually, then retry.'
+    );
+    error.code = 'ATC_INVALID_CONFIG';
+    return error;
+}
 
 /**
  * Get the path to the server presets file
  * @returns {string} Absolute path to server-presets.json
  */
 export function getServerPresetsPath() {
+    if (process.env.ATC_SERVER_PRESETS_PATH) return process.env.ATC_SERVER_PRESETS_PATH;
     return path.join(os.homedir(), '.config', 'atc', 'server-presets.json');
 }
 
@@ -26,32 +45,47 @@ export function getServerPresetsPath() {
  */
 export async function readServerPresets() {
     const presetsPath = getServerPresetsPath();
+    let content;
     try {
-        const content = await fs.readFile(presetsPath, 'utf8');
-        if (!content.trim()) return DEFAULT_SERVER_PRESETS;
-        const userPresets = JSON.parse(content);
-        // Merge: always include built-in presets (latest version), then user custom presets
-        const builtInNames = new Set(DEFAULT_SERVER_PRESETS.map(p => p.name));
-        const customPresets = userPresets.filter(p => !builtInNames.has(p.name) && !p.builtIn);
-        return [...DEFAULT_SERVER_PRESETS, ...customPresets];
+        content = await fs.readFile(presetsPath, 'utf8');
     } catch (error) {
-        if (error.code === 'ENOENT') {
-            try {
-                await fs.mkdir(path.dirname(presetsPath), { recursive: true });
-                await fs.writeFile(presetsPath, JSON.stringify(DEFAULT_SERVER_PRESETS, null, 2), 'utf8');
-                logger.info(`[ServerPresets] Created presets file with defaults at ${presetsPath}`);
-            } catch (writeError) {
-                logger.warn(`[ServerPresets] Could not create presets file: ${writeError.message}`);
-            }
-            return DEFAULT_SERVER_PRESETS;
+        if (error.code !== 'ENOENT') throw error;
+        const defaults = cloneJson(DEFAULT_SERVER_PRESETS);
+        try {
+            await atomicWriteFile(presetsPath, JSON.stringify(defaults, null, 2) + '\n');
+            logger.info(`[ServerPresets] Created presets file with defaults at ${presetsPath}`);
+        } catch (writeError) {
+            logger.warn(`[ServerPresets] Could not create presets file: ${writeError.message}`);
         }
-        if (error instanceof SyntaxError) {
-            logger.error(`[ServerPresets] Invalid JSON in presets at ${presetsPath}. Returning defaults.`);
-            return DEFAULT_SERVER_PRESETS;
-        }
-        logger.error(`[ServerPresets] Failed to read presets at ${presetsPath}:`, error.message);
-        throw error;
+        return defaults;
     }
+    if (!content.trim()) return cloneJson(DEFAULT_SERVER_PRESETS);
+
+    let userPresets;
+    try {
+        userPresets = JSON.parse(content);
+    } catch (error) {
+        // Never fall back to defaults here: the next save would overwrite
+        // the user's (fixable) file and lose their custom presets.
+        throw invalidPresetsError(presetsPath, error.message);
+    }
+    if (!Array.isArray(userPresets)) {
+        throw invalidPresetsError(presetsPath, 'top level is not a JSON array');
+    }
+    for (const entry of userPresets) {
+        if (!isObject(entry) || typeof entry.name !== 'string' || !entry.name) {
+            throw invalidPresetsError(presetsPath, 'preset entry without a string name');
+        }
+        if (entry.config !== undefined && !isObject(entry.config)) {
+            throw invalidPresetsError(presetsPath, `preset "${entry.name}" has a non-object config`);
+        }
+    }
+    // Merge: always include built-in presets (latest version), then user
+    // custom presets. Everything returned is a deep clone so callers can
+    // never mutate DEFAULT_SERVER_PRESETS through the result.
+    const builtInNames = new Set(DEFAULT_SERVER_PRESETS.map(p => p.name));
+    const customPresets = userPresets.filter(p => !builtInNames.has(p.name) && !p.builtIn);
+    return [...cloneJson(DEFAULT_SERVER_PRESETS), ...cloneJson(customPresets)];
 }
 
 /**
@@ -63,6 +97,8 @@ export async function readServerPresets() {
  * @returns {Promise<Array>} Updated array of all presets
  */
 export async function saveServerPreset(name, config, description) {
+    if (typeof name !== 'string' || !name.trim()) throw new TypeError('saveServerPreset: name must be a non-empty string');
+    if (!isObject(config)) throw new TypeError('saveServerPreset: config must be an object');
     // Reject overwriting built-in presets
     const builtInNames = new Set(DEFAULT_SERVER_PRESETS.map(p => p.name));
     if (builtInNames.has(name)) {
@@ -74,7 +110,7 @@ export async function saveServerPreset(name, config, description) {
 
     // Find or create user custom preset
     const existingIndex = allPresets.findIndex(p => p.name === name && !p.builtIn);
-    const newPreset = { name, config: { ...config } };
+    const newPreset = { name, config: cloneJson(config) };
     if (description && typeof description === 'string' && description.trim()) {
         newPreset.description = description.trim();
     }
@@ -89,7 +125,7 @@ export async function saveServerPreset(name, config, description) {
 
     try {
         await fs.mkdir(path.dirname(presetsPath), { recursive: true });
-        await fs.writeFile(presetsPath, JSON.stringify(allPresets, null, 2), 'utf8');
+        await atomicWriteFile(presetsPath, JSON.stringify(allPresets, null, 2) + '\n');
     } catch (error) {
         logger.error(`[ServerPresets] Failed to save preset:`, error.message);
         throw error;
@@ -105,7 +141,8 @@ export async function saveServerPreset(name, config, description) {
  * @param {Object} updates - Fields to update ({ name, description })
  * @returns {Promise<Array>} Updated array of all presets
  */
-export async function updateServerPreset(currentName, updates) {
+export async function updateServerPreset(currentName, updates = {}) {
+    if (!isObject(updates)) throw new TypeError('updateServerPreset: updates must be an object');
     const builtInNames = new Set(DEFAULT_SERVER_PRESETS.map(p => p.name));
     if (builtInNames.has(currentName)) {
         throw new Error(`Cannot edit built-in preset "${currentName}"`);
@@ -132,11 +169,11 @@ export async function updateServerPreset(currentName, updates) {
         }
     }
 
-    if (updates.name) {
+    if (typeof updates.name === 'string' && updates.name.trim()) {
         allPresets[index].name = updates.name.trim();
     }
     if (updates.description !== undefined) {
-        if (updates.description && updates.description.trim()) {
+        if (typeof updates.description === 'string' && updates.description.trim()) {
             allPresets[index].description = updates.description.trim();
         } else {
             delete allPresets[index].description;
@@ -180,7 +217,7 @@ export async function updateServerPreset(currentName, updates) {
 
     try {
         await fs.mkdir(path.dirname(presetsPath), { recursive: true });
-        await fs.writeFile(presetsPath, JSON.stringify(allPresets, null, 2), 'utf8');
+        await atomicWriteFile(presetsPath, JSON.stringify(allPresets, null, 2) + '\n');
         logger.info(`[ServerPresets] Updated preset${hasConfigChange ? ' config' : ' metadata'}: ${currentName}${hasNameChange ? ` → ${updates.name}` : ''}`);
     } catch (error) {
         logger.error(`[ServerPresets] Failed to update preset:`, error.message);
@@ -215,7 +252,7 @@ export async function deleteServerPreset(name) {
     }
 
     try {
-        await fs.writeFile(presetsPath, JSON.stringify(allPresets, null, 2), 'utf8');
+        await atomicWriteFile(presetsPath, JSON.stringify(allPresets, null, 2) + '\n');
         logger.info(`[ServerPresets] Deleted preset: ${name}`);
     } catch (error) {
         logger.error(`[ServerPresets] Failed to delete preset:`, error.message);

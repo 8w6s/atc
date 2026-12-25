@@ -5,6 +5,7 @@ import { Readable } from 'stream';
 import zlib from 'zlib';
 import { config } from '../config.js';
 import { proxyPool } from './proxy-pool.js';
+import { getEnvProxyUrl } from './env-proxy.js';
 
 /*
  * Google Frontend (GFE) correlates requests sharing a keep-alive TLS socket and
@@ -102,97 +103,157 @@ function resolvePoolKey(options, authHeader, rawBody) {
 }
 
 function evictStalePools(now) {
+    // Never destroy an agent with requests in flight: Agent.destroy()
+    // kills its sockets mid-stream. Busy pools are skipped and become
+    // evictable once their last request releases (lastUsed is refreshed
+    // on release, so a long stream does not look "idle" afterwards).
     for (const [key, entry] of agentPools.entries()) {
+        if (entry.inFlight > 0) continue;
         if (now - entry.lastUsed > POOL_IDLE_TTL_MS) {
             entry.agent.destroy();
             agentPools.delete(key);
         }
     }
     while (agentPools.size >= MAX_POOLS) {
-        const oldestKey = agentPools.keys().next().value;
-        if (!oldestKey) break;
-        const oldest = agentPools.get(oldestKey);
-        oldest?.agent.destroy();
-        agentPools.delete(oldestKey);
+        let evicted = false;
+        for (const [key, entry] of agentPools.entries()) {
+            if (entry.inFlight > 0) continue;
+            entry.agent.destroy();
+            agentPools.delete(key);
+            evicted = true;
+            break;
+        }
+        // Every pool is busy: temporarily exceed MAX_POOLS rather than
+        // cutting live requests.
+        if (!evicted) break;
     }
 }
 
-function getIsolatedAgent(poolKey, testTlsOptions = null) {
+/**
+ * Resolve which proxy (if any) a request should use.
+ * Pool selection wins; when the pool feature is off, fall back to the
+ * HTTP(S)_PROXY env proxy so Google traffic honors it like global fetch.
+ * When the pool is on but every proxy is cooling down, selectProxy()
+ * returning null means "direct fallback" — do not override that with env.
+ */
+function resolveProxyForRequest(poolKey, targetHostname, targetPort) {
+    const poolProxy = proxyPool.selectProxy(poolKey);
+    if (poolProxy) return { proxyUrl: poolProxy, fromPool: true };
+    if (!proxyPool.isEnabled()) {
+        const envProxy = getEnvProxyUrl({ protocol: 'https:', hostname: targetHostname, port: targetPort });
+        if (envProxy) return { proxyUrl: envProxy, fromPool: false };
+    }
+    return { proxyUrl: null, fromPool: false };
+}
+
+function acquireIsolatedAgent(poolKey, { testTlsOptions = null, targetHostname = null, targetPort = 443 } = {}) {
     const now = Date.now();
-    const proxyUrl = testTlsOptions ? null : proxyPool.selectProxy(poolKey);
-    const effectiveKey = testTlsOptions
-        ? `test:${poolKey}`
-        : (proxyUrl ? `${poolKey}:${proxyUrl}` : poolKey);
+    const { proxyUrl, fromPool } = resolveProxyForRequest(poolKey, targetHostname, targetPort);
+    const effectiveKey = [
+        testTlsOptions ? `test:${poolKey}` : poolKey,
+        // Hash so proxy credentials never sit in a map key.
+        proxyUrl ? hashKey('proxy', proxyUrl) : 'direct'
+    ].join(':');
 
-    const existing = agentPools.get(effectiveKey);
-    if (existing) {
-        existing.lastUsed = now;
+    let entry = agentPools.get(effectiveKey);
+    if (entry) {
+        entry.lastUsed = now;
         agentPools.delete(effectiveKey);
-        agentPools.set(effectiveKey, existing);
-        return existing.agent;
-    }
+        agentPools.set(effectiveKey, entry);
+    } else {
+        evictStalePools(now);
 
-    evictStalePools(now);
+        /*
+         * Node's Agent `timeout` option applies to active in-flight sockets as well as
+         * idle ones, which would abort deep thinking models whose TTFT exceeds 30s.
+         * Arm the 30s timeout only when the socket enters the free pool (matching Go's
+         * http.Transport.IdleConnTimeout) and clear/extend it while a request is active.
+         */
+        const agentOptions = {
+            keepAlive: true,
+            keepAliveMsecs: 15000,
+            maxSockets: 6,
+            maxFreeSockets: 2,
+            ALPNProtocols: ['http/1.1'],
+            ...(testTlsOptions || {})
+        };
+        // createConnection must NOT go through agentOptions: https.Agent
+        // overwrites it with its own tls.connect wrapper, which silently
+        // disabled the whole proxy pool. Assign after construction.
+        delete agentOptions.createConnection;
+        const agent = new https.Agent(agentOptions);
 
-    /*
-     * Node's Agent `timeout` option applies to active in-flight sockets as well as
-     * idle ones, which would abort deep thinking models whose TTFT exceeds 30s.
-     * Arm the 30s timeout only when the socket enters the free pool (matching Go's
-     * http.Transport.IdleConnTimeout) and clear/extend it while a request is active.
-     */
-    const agentOptions = {
-        keepAlive: true,
-        keepAliveMsecs: 15000,
-        maxSockets: 6,
-        maxFreeSockets: 2,
-        ALPNProtocols: ['http/1.1'],
-        ...(testTlsOptions || {})
-    };
-
-    if (proxyUrl && !testTlsOptions) {
-        agentOptions.createConnection = (connOpts, callback) => {
-            proxyPool.createProxiedTLSSocket({
-                proxyUrl,
-                targetHost: connOpts.host,
-                targetPort: connOpts.port || 443,
-                timeoutMs: config?.proxyTimeoutMs || 10000,
-                alpnProtocols: ['http/1.1']
-            }).then((socket) => {
-                proxyPool.reportResult(proxyUrl, true);
-                callback(null, socket);
-            }).catch((err) => {
-                proxyPool.reportResult(proxyUrl, false, err);
-                if (config?.proxyFallbackDirect !== false) {
-                    try {
-                        const directSocket = tls.connect(connOpts, () => {
-                            callback(null, directSocket);
-                        });
-                        directSocket.on('error', (tlsErr) => callback(tlsErr));
-                    } catch (e) {
-                        callback(e);
+        if (proxyUrl) {
+            agent.createConnection = (connOpts, callback) => {
+                let callbackFired = false;
+                const done = (err, socket) => {
+                    if (callbackFired) {
+                        if (socket) socket.destroy();
+                        return;
                     }
-                } else {
-                    callback(err);
-                }
-            });
-        };
+                    callbackFired = true;
+                    callback(err, socket);
+                };
+                proxyPool.createProxiedTLSSocket({
+                    proxyUrl,
+                    targetHost: connOpts.host,
+                    targetPort: connOpts.port || 443,
+                    servername: connOpts.servername || connOpts.host,
+                    timeoutMs: config?.proxyTimeoutMs || 10000,
+                    alpnProtocols: ['http/1.1'],
+                    targetTlsOptions: testTlsOptions || undefined
+                }).then((socket) => {
+                    if (fromPool) proxyPool.reportResult(proxyUrl, true);
+                    done(null, socket);
+                }).catch((err) => {
+                    if (fromPool) proxyPool.reportResult(proxyUrl, false, err);
+                    const allowDirectFallback = fromPool && config?.proxyFallbackDirect !== false;
+                    if (!allowDirectFallback) {
+                        done(err);
+                        return;
+                    }
+                    try {
+                        const directSocket = tls.connect({
+                            ...(testTlsOptions || {}),
+                            host: connOpts.host,
+                            port: connOpts.port || 443,
+                            servername: connOpts.servername || connOpts.host,
+                            ALPNProtocols: ['http/1.1']
+                        }, () => done(null, directSocket));
+                        directSocket.once('error', (tlsErr) => done(tlsErr));
+                    } catch (e) {
+                        done(e);
+                    }
+                });
+            };
+        }
+
+        agent.on('free', (socket) => {
+            clearIdleTimeout(socket);
+            const onIdle = () => {
+                socket[IDLE_HANDLER_SYM] = null;
+                socket.destroy();
+            };
+            socket[IDLE_HANDLER_SYM] = onIdle;
+            const idleSec = Math.max(5, Math.min(180, Number(config?.keepAliveIdleSec) || 30));
+            socket.setTimeout(idleSec * 1000, onIdle);
+        });
+
+        entry = { agent, lastUsed: now, inFlight: 0 };
+        agentPools.set(effectiveKey, entry);
     }
 
-    const agent = new https.Agent(agentOptions);
-
-    agent.on('free', (socket) => {
-        clearIdleTimeout(socket);
-        const onIdle = () => {
-            socket[IDLE_HANDLER_SYM] = null;
-            socket.destroy();
-        };
-        socket[IDLE_HANDLER_SYM] = onIdle;
-        const idleSec = Math.max(5, Math.min(180, Number(config?.keepAliveIdleSec) || 30));
-        socket.setTimeout(idleSec * 1000, onIdle);
-    });
-
-    agentPools.set(effectiveKey, { agent, lastUsed: now });
-    return agent;
+    entry.inFlight++;
+    entry.lastUsed = now;
+    let released = false;
+    const release = () => {
+        if (released) return;
+        released = true;
+        entry.inFlight = Math.max(0, entry.inFlight - 1);
+        entry.lastUsed = Date.now();
+    };
+    const touch = () => { entry.lastUsed = Date.now(); };
+    return { agent: entry.agent, release, touch };
 }
 
 function serializeBody(body) {
@@ -263,7 +324,12 @@ export async function upstreamFetch(url, options = {}) {
         await waitForPacerSlot(poolKey, effectivePacerMs, options.signal);
     }
 
-    const agent = getIsolatedAgent(poolKey, testTlsOptions);
+    const targetPort = parsedUrl.port ? Number(parsedUrl.port) : 443;
+    const { agent, release } = acquireIsolatedAgent(poolKey, {
+        testTlsOptions,
+        targetHostname: parsedUrl.hostname,
+        targetPort
+    });
 
     return new Promise((resolve, reject) => {
         const req = https.request(
@@ -317,9 +383,22 @@ export async function upstreamFetch(url, options = {}) {
                 }
 
                 if (NULL_BODY_STATUSES.has(status)) {
+                    res.once('end', release);
+                    res.once('close', release);
+                    res.once('error', release);
                     res.resume();
                     resolve(new Response(null, { status, statusText, headers: responseHeaders }));
                     return;
+                }
+
+                // Hold the pool entry until the body is fully consumed,
+                // closed, or errors — eviction must not kill live streams.
+                bodyStream.once('end', release);
+                bodyStream.once('close', release);
+                bodyStream.once('error', release);
+                if (bodyStream !== res) {
+                    res.once('error', release);
+                    res.once('close', release);
                 }
 
                 resolve(new Response(Readable.toWeb(bodyStream), { status, statusText, headers: responseHeaders }));
@@ -338,6 +417,7 @@ export async function upstreamFetch(url, options = {}) {
         });
 
         req.on('error', (err) => {
+            release();
             reject(err);
         });
 
@@ -346,6 +426,12 @@ export async function upstreamFetch(url, options = {}) {
         }
         req.end();
     });
+}
+
+export function getUpstreamPoolStats() {
+    let inFlight = 0;
+    for (const entry of agentPools.values()) inFlight += entry.inFlight || 0;
+    return { pools: agentPools.size, inFlight };
 }
 
 export function clearUpstreamPools() {

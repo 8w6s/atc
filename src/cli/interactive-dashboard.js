@@ -1,9 +1,17 @@
 import readline from 'readline';
-import { existsSync, readFileSync, writeFileSync } from 'fs';
-import { dirname, join } from 'path';
+import { join } from 'path';
 import { ACCOUNT_CONFIG_PATH } from '../constants.js';
-import { loadAccounts, saveAccounts } from '../account-manager/storage.js';
-import { config, saveConfig, reloadConfig } from '../config.js';
+import { loadAccounts } from '../account-manager/storage.js';
+import { config, reloadConfig } from '../config.js';
+import {
+    getConfigDir,
+    getClaudeDir,
+    readJsonStrict,
+    updateJsonFile,
+    parsePort,
+    openBrowser,
+    isReservedKey
+} from './safe-fs.js';
 import { getPackageVersion } from '../utils/helpers.js';
 import { renderRoundedBox, padEndVisible, truncateVisible } from '../utils/terminal-box.js';
 import { syncClaudeDesktopIntegration } from '../utils/claude-config.js';
@@ -11,18 +19,15 @@ import { SAFETY_TIPS, getTipTickerFrame } from './tips.js';
 import {
     normalizeCustomProfile,
     evaluateCustomProfileRisk,
-    slugifyProfileId
+    slugifyProfileId,
+    listCustomProfiles
 } from '../account-manager/strategies/index.js';
 import {
     getProxyPort,
-    getServicePid,
     loginAccount,
-    checkAccounts,
     switchAccount,
     toggleAccount,
-    removeAccount,
-    showModelMappings,
-    verifyAccount
+    removeAccount
 } from './terminal-manager.js';
 
 // Calibrated ANSI color palette for high contrast and readability on dark terminals
@@ -74,6 +79,83 @@ const c = {
     showCursor: '\x1b[?25h'
 };
 
+/**
+ * Strip terminal escape / control sequences from untrusted strings
+ * (emails, model ids, verify URLs from disk or the daemon) before they
+ * are rendered, so they cannot repaint the TUI or smuggle OSC links.
+ */
+export function sanitizeTerminalText(value) {
+    return String(value ?? '')
+        .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+        .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+        .replace(/\x1b[@-Z\\-_]/g, '')
+        .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '')
+        .replace(/\t/g, ' ');
+}
+
+/** Fixed-width mask for secret display; never reveals the value or its length. */
+export function maskSecret(value) {
+    return value ? '••••••••' : '(none set)';
+}
+
+/**
+ * Start index of a scroll window of `avail` rows over `total` rows that
+ * keeps `selected` visible. Pure helper for the main list viewport.
+ */
+export function computeScrollWindow(total, selected, avail) {
+    if (avail <= 0 || total <= avail) return 0;
+    const sel = Math.max(0, Math.min(selected, total - 1));
+    const start = sel - Math.floor(avail / 2);
+    return Math.max(0, Math.min(start, total - avail));
+}
+
+/**
+ * Pick the healthiest eligible account. Returns a 0-based index or -1
+ * when the pool is empty / nobody is eligible (caller must not switch).
+ * remainingFraction 0 means exhausted (0), not "unknown" (0.5).
+ * Legacy accounts without an `enabled` field count as enabled.
+ */
+export function pickBestAccountIndex(accounts, liveMap = new Map(), limitsMap = new Map()) {
+    if (!Array.isArray(accounts)) return -1;
+    const tierWeight = { ultra: 30, pro: 20, plus: 10, free: 0 };
+    let bestIdx = -1;
+    let bestScore = -1;
+    accounts.forEach((acc, i) => {
+        if (!acc || acc.enabled === false || acc.isInvalid) return;
+        const live = liveMap.get(acc.email) || {};
+        if (live.status === 'invalid' || live.status === 'banned' || live.status === 'verify-required') return;
+        const lim = limitsMap.get(acc.email) || {};
+        const tier = String(lim.subscription?.tier || acc.subscription?.tier || 'free').toLowerCase();
+        const high = live.models?.['gemini-3.8-flash-high']
+            || lim.models?.['gemini-3.8-flash-high']
+            || acc.quota?.models?.['gemini-3.8-flash-high'];
+        const frac = high?.remainingFraction ?? 0.5;
+        const clamped = Math.max(0, Math.min(1, Number(frac) || 0));
+        const quotaScore = Math.round(clamped * 70);
+        const bonus = tierWeight[tier] !== undefined ? tierWeight[tier] : 0;
+        const totalScore = quotaScore + bonus;
+        if (totalScore > bestScore) {
+            bestScore = totalScore;
+            bestIdx = i;
+        }
+    });
+    return bestIdx;
+}
+
+/** Interpret a terminal-manager result: true / false / null (legacy undefined = unknown). */
+export function interpretActionResult(res) {
+    if (res === undefined || res === null) return null;
+    if (typeof res === 'boolean') return res;
+    if (typeof res === 'string') return !/fail|error|invalid|not found|refused/i.test(res);
+    if (typeof res === 'object') {
+        if (res.ok === false || res.success === false) return false;
+        if (res.ok === true || res.success === true) return true;
+        if (res.error) return false;
+        return true;
+    }
+    return true;
+}
+
 function drawHeaderBox(titleText, innerWidth = 76) {
     return renderRoundedBox(`  \x1b[1;38;5;48m${titleText}\x1b[0m`, {
         innerWidth,
@@ -104,7 +186,7 @@ function formatTimeAgo(isoString) {
 }
 
 function formatPlanBadge(tier) {
-    const t = (tier || 'unknown').toLowerCase();
+    const t = sanitizeTerminalText(tier || 'unknown').toLowerCase();
     switch (t) {
         case 'ultra':
             return `${c.planUltra}[ultra]${c.reset}`;
@@ -150,7 +232,7 @@ function getAccountQuotaSummary(models = {}) {
 }
 
 function formatDisplayEmail(email) {
-    const raw = String(email || '');
+    const raw = sanitizeTerminalText(email || '');
     if (!config?.maskEmails || !raw.includes('@')) return raw;
     const [local, domain] = raw.split('@');
     if (local.length <= 4) {
@@ -256,12 +338,13 @@ function getStrategyCycle() {
     ];
 
     const customList = Array.isArray(config?.customModes) ? config.customModes : [];
-    const customs = customList.map((raw) => {
-        const p = normalizeCustomProfile(raw);
+    // listCustomProfiles assigns collision-free ids: two profiles whose
+    // names slugify alike must stay distinct rows / strategy targets.
+    const customs = listCustomProfiles(customList).map((p) => {
         const risk = evaluateCustomProfileRisk(p);
         return {
             id: `custom:${p.id}`,
-            label: p.name,
+            label: sanitizeTerminalText(p.name),
             isCustom: true,
             customProfile: p,
             riskTag: risk.riskTag,
@@ -292,43 +375,91 @@ function wrapPlainText(text, maxWidth) {
 }
 
 
-function getMappingTarget(mm, modelId) {
+/**
+ * Resolve a client model id to its backend mapping. Never recurses:
+ * an unmapped canonical id (e.g. claude-sonnet-5-5 with an empty
+ * modelMapping) falls back directly to the family default instead of
+ * calling itself with the same argument forever.
+ */
+export function getMappingTarget(mm, modelId) {
     if (!modelId) return 'none';
-    const val = mm[modelId] || mm[modelId.toLowerCase()];
-    if (!val) {
-        if (modelId.includes('opus')) return getMappingTarget(mm, 'claude-opus-5-5') || 'gemini-3.8-flash-high';
-        if (modelId.includes('sonnet')) return getMappingTarget(mm, 'claude-sonnet-5-5') || 'gemini-3.8-flash-high';
-        if (modelId.includes('haiku')) return getMappingTarget(mm, 'claude-haiku-5-5') || 'gemini-3.1-flash-lite';
-        return 'gemini-3.8-flash-high';
+    const map = (mm && typeof mm === 'object') ? mm : {};
+    const extract = (val) => (typeof val === 'object' && val !== null ? (val.mapping || 'unknown') : val);
+    const lookup = (key) => (Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined);
+
+    const id = String(modelId);
+    const direct = lookup(id) ?? lookup(id.toLowerCase());
+    if (direct) return extract(direct);
+
+    const lower = id.toLowerCase();
+    let canonical = null;
+    let fallback = 'gemini-3.8-flash-high';
+    if (lower.includes('opus')) {
+        canonical = 'claude-opus-5-5';
+    } else if (lower.includes('sonnet')) {
+        canonical = 'claude-sonnet-5-5';
+    } else if (lower.includes('haiku')) {
+        canonical = 'claude-haiku-5-5';
+        fallback = 'gemini-3.1-flash-lite';
     }
-    return typeof val === 'object' ? (val.mapping || 'unknown') : val;
+    if (canonical && canonical !== lower) {
+        const viaCanonical = lookup(canonical);
+        if (viaCanonical) return extract(viaCanonical);
+    }
+    return fallback;
+}
+
+function getAtcConfigPath() {
+    const dir = getConfigDir();
+    return dir ? join(dir, 'config.json') : null;
+}
+
+/**
+ * Read-modify-write the atc config: reloads the file immediately before
+ * saving (no stale snapshot clobber), refuses to overwrite corrupt JSON
+ * (backup preserved by safe-fs), writes atomically. The mutator applies
+ * only this screen's delta onto the freshest disk state. Throws on error.
+ */
+function updateAtcConfig(mutator) {
+    const configPath = getAtcConfigPath();
+    if (!configPath) throw new Error('Cannot determine home directory; refusing to write config to a relative path.');
+    const written = updateJsonFile(configPath, (fresh) => {
+        const base = (fresh && typeof fresh === 'object' && !Array.isArray(fresh)) ? fresh : {};
+        mutator(base);
+        return base;
+    });
+    reloadConfig();
+    return written;
 }
 
 function getClaudeSettingsPath() {
-    const home = process.env.USERPROFILE || process.env.HOME || '';
-    return join(home, '.claude', 'settings.json');
+    const dir = getClaudeDir();
+    return dir ? join(dir, 'settings.json') : null;
 }
 
+/** Strict read: corrupt ~/.claude/settings.json throws (with backup) instead of being treated as {}. */
 function readClaudeSettings() {
-    try {
-        const p = getClaudeSettingsPath();
-        if (existsSync(p)) {
-            return JSON.parse(readFileSync(p, 'utf-8'));
-        }
-    } catch {
-        // ignore
-    }
-    return { env: {} };
+    const settingsPath = getClaudeSettingsPath();
+    if (!settingsPath) throw new Error('Cannot determine home directory; cannot locate ~/.claude/settings.json.');
+    const { value } = readJsonStrict(settingsPath, {});
+    const settings = (value && typeof value === 'object' && !Array.isArray(value)) ? value : {};
+    if (!settings.env || typeof settings.env !== 'object' || Array.isArray(settings.env)) settings.env = {};
+    return settings;
 }
 
-function writeClaudeSettings(settings) {
-    try {
-        const p = getClaudeSettingsPath();
-        writeFileSync(p, JSON.stringify(settings, null, 2), 'utf-8');
-        return true;
-    } catch {
-        return false;
-    }
+/**
+ * Apply a delta to ~/.claude/settings.json on the freshest disk state.
+ * Creates ~/.claude if needed; corrupt JSON aborts with a backup.
+ */
+function updateClaudeSettings(mutator) {
+    const settingsPath = getClaudeSettingsPath();
+    if (!settingsPath) throw new Error('Cannot determine home directory; cannot locate ~/.claude/settings.json.');
+    return updateJsonFile(settingsPath, (fresh) => {
+        const base = (fresh && typeof fresh === 'object' && !Array.isArray(fresh)) ? fresh : {};
+        if (!base.env || typeof base.env !== 'object' || Array.isArray(base.env)) base.env = {};
+        mutator(base);
+        return base;
+    });
 }
 
 
@@ -404,6 +535,13 @@ function getShimmerTitle() {
 }
 
 export async function runInteractiveDashboard(options = {}) {
+    // A TUI in a pipe would enter the alt-screen and hang forever waiting
+    // for keypresses that can never arrive. Fail fast with a clear error.
+    if (!process.stdin.isTTY || !process.stdout.isTTY) {
+        console.error('atc dashboard requires an interactive terminal (TTY). stdin/stdout is not a TTY; run it directly in a terminal, or use non-interactive commands such as `atc status`.');
+        process.exitCode = 1;
+        return;
+    }
     let accountsData = await loadAccounts(ACCOUNT_CONFIG_PATH);
     let port = getProxyPort();
 
@@ -413,13 +551,18 @@ export async function runInteractiveDashboard(options = {}) {
     let statusTimer = null;
     let isSubScreenActive = false;
     let activeSubScreenRender = null;
+    let exited = false;
+    let keyBusy = false;
+    const keyQueue = [];
 
     function setStatus(msg, durationMs = 2000) {
-        statusMessage = msg;
+        if (exited) return;
+        statusMessage = sanitizeTerminalText(msg);
         if (statusTimer) clearTimeout(statusTimer);
         if (!isSubScreenActive) render();
         if (durationMs > 0) {
             statusTimer = setTimeout(() => {
+                if (exited) return;
                 statusMessage = '';
                 if (!isSubScreenActive) render();
             }, durationMs);
@@ -519,7 +662,7 @@ export async function runInteractiveDashboard(options = {}) {
         const liveActiveEmail = proxyHealth?.activeEmail || null;
         accounts.forEach((acc, i) => {
             const isLiveCurrent = liveActiveEmail
-                ? (acc.email.toLowerCase() === liveActiveEmail.toLowerCase())
+                ? (String(acc.email || '').toLowerCase() === String(liveActiveEmail).toLowerCase())
                 : (i === activeIndex);
             list.push({
                 type: 'account',
@@ -534,15 +677,40 @@ export async function runInteractiveDashboard(options = {}) {
 
     let items = getItems();
     let selectedIndex = items.findIndex(it => it.type === 'account' && it.isCurrent);
-    if (selectedIndex === -1) selectedIndex = items.findIndex(it => it.type === 'account') || 1;
-    if (selectedIndex === -1) selectedIndex = 1;
+    if (selectedIndex === -1) selectedIndex = items.findIndex(it => it.type === 'account');
+    if (selectedIndex === -1) selectedIndex = items.findIndex(it => it.type !== 'header');
+    if (selectedIndex === -1) selectedIndex = 0;
+
+    /** Keep selectedIndex inside the (possibly rebuilt/shrunk) item list and off headers. */
+    function clampSelectedIndex() {
+        if (!items || items.length === 0) {
+            selectedIndex = 0;
+            return;
+        }
+        if (!Number.isInteger(selectedIndex) || selectedIndex < 0) selectedIndex = 0;
+        if (selectedIndex >= items.length) selectedIndex = items.length - 1;
+        if (items[selectedIndex]?.type === 'header') {
+            let next = selectedIndex + 1;
+            while (next < items.length && items[next]?.type === 'header') next++;
+            if (next < items.length) {
+                selectedIndex = next;
+            } else {
+                let prev = selectedIndex - 1;
+                while (prev >= 0 && items[prev]?.type === 'header') prev--;
+                selectedIndex = Math.max(0, prev);
+            }
+        }
+    }
+
 
     // Enter alternate screen buffer, disable line wrap & hide cursor for 100% flicker-free isolated TUI
     process.stdout.write(c.enterAltScreen + c.disableWrap + c.hideCursor);
 
     // Fixed-height, 0% flicker render function
     function render() {
-        if (isSubScreenActive) return;
+        if (exited || isSubScreenActive) return;
+        clampSelectedIndex();
+        let selectedLineIdx = 0;
         let buf = c.hideCursor + c.disableWrap + c.cursorHome;
 
         // Header Title
@@ -594,6 +762,7 @@ export async function runInteractiveDashboard(options = {}) {
         for (let i = 0; i < items.length; i++) {
             const it = items[i];
             const isSelected = i === selectedIndex;
+            if (isSelected) selectedLineIdx = (buf.match(/\n/g) || []).length;
 
             if (it.type === 'header') {
                 buf += `\x1b[1;38;5;110m${it.label}${c.reset}${c.clearToEndOfLine}\n`;
@@ -699,7 +868,7 @@ export async function runInteractiveDashboard(options = {}) {
                 // Column 5: Status Badge (strictly 12-char width)
                 let statusLabel = '[ok]';
                 let statusColor = c.statusOk;
-                if (!acc.enabled) {
+                if (acc.enabled === false) {
                     statusLabel = '[disabled]';
                     statusColor = c.statusMuted;
                 } else if (hasVerifyUrl) {
@@ -832,6 +1001,29 @@ export async function runInteractiveDashboard(options = {}) {
         // Fixed Footer line (no trailing newline to guarantee no terminal auto-scroll)
         buf += `${globalBar}${c.clearToEndOfLine}${c.clearToEndOfScreen}`;
 
+        /*
+         * Viewport scrolling: when the list is taller than the terminal,
+         * keep the header (title + optional tip) and the 3-line footer
+         * (info/context/global) always visible and window the item rows
+         * around the selected line.
+         */
+        const termRows = process.stdout.rows || 24;
+        const allLines = buf.split('\n');
+        if (allLines.length > termRows && termRows >= 6) {
+            const headerCount = (tipsVisible && SAFETY_TIPS.length > 0) ? 2 : 1;
+            const footerCount = 3;
+            const avail = Math.max(1, termRows - headerCount - footerCount);
+            const middle = allLines.slice(headerCount, allLines.length - footerCount);
+            const start = computeScrollWindow(middle.length, selectedLineIdx - headerCount, avail);
+            const windowed = [
+                ...allLines.slice(0, headerCount),
+                ...middle.slice(start, start + avail),
+                ...allLines.slice(allLines.length - footerCount)
+            ];
+            process.stdout.write(windowed.join('\n'));
+            return;
+        }
+
         process.stdout.write(buf);
     }
 
@@ -854,7 +1046,10 @@ export async function runInteractiveDashboard(options = {}) {
 
     return new Promise((resolve) => {
         function cleanupAndExit() {
+            if (exited) return; // idempotent: q during an in-flight refresh + later paths
+            exited = true;
             if (shimmerTimer) clearInterval(shimmerTimer);
+            if (statusTimer) clearTimeout(statusTimer);
             process.stdout.removeListener('resize', onResize);
             process.stdout.write(c.exitAltScreen + c.enableWrap + c.showCursor);
             if (process.stdin.isTTY) process.stdin.setRawMode(false);
@@ -871,7 +1066,7 @@ export async function runInteractiveDashboard(options = {}) {
          * ConPTY line discipline; only readline prompts opt into lineMode = true.
          */
         async function runSubScreen(fn, { lineMode = false } = {}) {
-            if (isSubScreenActive) return;
+            if (exited || isSubScreenActive) return;
             isSubScreenActive = true;
             activeSubScreenRender = null;
             if (shimmerTimer) {
@@ -895,21 +1090,28 @@ export async function runInteractiveDashboard(options = {}) {
             try {
                 await fn();
             } catch (err) {
-                console.error(`\n${c.statusDanger}Error: ${err.message}${c.reset}`);
-                await new Promise(r => setTimeout(r, 1500));
+                if (!exited) {
+                    console.error(`\n${c.statusDanger}Error: ${sanitizeTerminalText(err?.message || err)}${c.reset}`);
+                    await new Promise(r => setTimeout(r, 1500));
+                }
             } finally {
                 activeSubScreenRender = null;
-                if (process.stdin.isTTY) {
-                    process.stdin.setRawMode(true);
-                }
-                process.stdin.resume();
-                process.stdin.on('keypress', onKeypress);
-                process.stdout.write(c.hideCursor + c.disableWrap + c.cursorHome + c.clearScreen);
-                await refreshData();
-                items = getItems();
                 isSubScreenActive = false;
-                render();
-                shimmerTimer = setInterval(() => render(), 75);
+                if (!exited) {
+                    if (process.stdin.isTTY) {
+                        process.stdin.setRawMode(true);
+                    }
+                    process.stdin.resume();
+                    process.stdin.on('keypress', onKeypress);
+                    process.stdout.write(c.hideCursor + c.disableWrap + c.cursorHome + c.clearScreen);
+                    await refreshData();
+                    if (!exited) {
+                        items = getItems();
+                        clampSelectedIndex();
+                        render();
+                        shimmerTimer = setInterval(() => render(), 75);
+                    }
+                }
             }
         }
 
@@ -947,7 +1149,7 @@ export async function runInteractiveDashboard(options = {}) {
                     claudeDesktopSync: config?.claudeDesktopSync !== false,
                     proxyPort: config?.port || port || 43128,
                     bindHost: config?.bindHost === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1',
-                    secretKey: config?.apiKey || 'atc-local-key',
+                    secretKey: config?.apiKey || '',
                     streamTimeoutSec: config?.upstreamTimeoutSec ?? 300,
                     quotaTtlSec: config?.quotaRefreshTtlSec ?? 300,
                     loginTimeoutSec: config?.loginTimeoutSec || 120,
@@ -963,6 +1165,15 @@ export async function runInteractiveDashboard(options = {}) {
                     maskEmails: !!config?.maskEmails,
                     shimmerTitle: config?.shimmerTitle !== false
                 };
+
+                // Snapshot for delta-save: only fields the user actually
+                // changed are applied onto the freshest disk config.
+                const initialState = { ...state };
+                const daemonPortAtOpen = port || state.proxyPort;
+                const initialBindHost = state.bindHost;
+                let secretKeyEdited = false;
+                let settingsOutcome = null; // 'saved' | 'cancelled'
+                let saveResult = null;
 
                 const TABS = [
                     { id: 'anti_ban', title: 'Anti-Ban & Pacing' },
@@ -1294,7 +1505,7 @@ export async function runInteractiveDashboard(options = {}) {
                         state.claudeDesktopSync = true;
                         state.proxyPort = port || 43128;
                         state.bindHost = '127.0.0.1';
-                        state.secretKey = state.secretKey || 'atc-local-key';
+                        // Reset never invents a secret key; existing key is kept as-is.
                         state.streamTimeoutSec = 300;
                         state.quotaTtlSec = 300;
                         state.loginTimeoutSec = 120;
@@ -1321,7 +1532,7 @@ export async function runInteractiveDashboard(options = {}) {
                         if (it.key === 'hourlyCap' && val === 0) return 'Unlimited';
                         return it.unit ? `${val}${it.unit.startsWith(' ') ? it.unit : ' ' + it.unit}`.trim() : String(val);
                     }
-                    if (it.type === 'text') return val || '(none)';
+                    if (it.type === 'text') return maskSecret(val);
                     return '';
                 }
 
@@ -1384,7 +1595,10 @@ export async function runInteractiveDashboard(options = {}) {
                         let valStyled = '';
                         let valPlainLen = 0;
                         if (isSel && isFocusEditing) {
-                            const rawBox = `[ ${editBuffer || ''}_ ]`;
+                            const shownBuffer = it.key === 'secretKey'
+                                ? '•'.repeat(Math.min(editBuffer.length, 24))
+                                : sanitizeTerminalText(editBuffer || '');
+                            const rawBox = `[ ${shownBuffer}_ ]`;
                             valPlainLen = rawBox.length;
                             valStyled = `\x1b[1;38;5;226;48;5;236m${rawBox}\x1b[0m`;
                         } else {
@@ -1418,7 +1632,7 @@ export async function runInteractiveDashboard(options = {}) {
 
                     out += `  ${c.clearToEndOfLine}\n`;
                     if (notice) {
-                        out += `  \x1b[38;5;120m✓ ${notice}\x1b[0m${c.clearToEndOfLine}\n`;
+                        out += `  \x1b[38;5;120m✓ ${sanitizeTerminalText(notice)}\x1b[0m${c.clearToEndOfLine}\n`;
                         out += `  ${c.clearToEndOfLine}\n`;
                     } else if (curWarn) {
                         const warnLines = wrapPlainText(`▲ ${curWarn}`, wrapCols);
@@ -1448,80 +1662,153 @@ export async function runInteractiveDashboard(options = {}) {
                     if (isFocusEditing) {
                         out += `  ${c.textMuted}[0-9 / Text] Type  ·  [Backspace] Delete  ·  [Enter] Confirm  ·  [ESC] Cancel Edit${c.reset}${c.clearToEndOfLine}${c.clearToEndOfScreen}`;
                     } else {
-                        out += `  ${c.textMuted}[←/→] Switch Tab  ·  [↑↓] Move  ·  [Enter / Space] Toggle  ·  [ESC] Save & Exit${c.reset}${c.clearToEndOfLine}${c.clearToEndOfScreen}`;
+                        out += `  ${c.textMuted}[←/→] Switch Tab  ·  [↑↓] Move  ·  [Enter / Space] Toggle  ·  [Ctrl+S] Save & Exit  ·  [ESC] Cancel (no save)${c.reset}${c.clearToEndOfLine}${c.clearToEndOfScreen}`;
                     }
 
                     process.stdout.write(out);
                 }
 
                 async function saveAllSettings() {
-                    const accSel = {
-                        ...(config.accountSelection || {}),
-                        stepThreshold: state.thresholdPct / 100,
-                        requestThreshold: state.reqCap,
-                        minStaySec: state.minStaySec,
-                        idleBreakSec: state.idleBreakSec
+                    const validPort = parsePort(state.proxyPort, { min: 1024, max: 65535 });
+                    if (!validPort) {
+                        throw new Error(`Invalid proxy port "${state.proxyPort}": must be an integer in 1024-65535. Nothing was saved.`);
+                    }
+                    state.proxyPort = validPort;
+                    const pendingRestart = state.proxyPort !== daemonPortAtOpen || state.bindHost !== initialBindHost;
+                    if (state.bindHost === '0.0.0.0' && !state.secretKey) {
+                        throw new Error('Refusing to bind 0.0.0.0 without a Secret API Key (LAN would use your quota). Set a key or keep 127.0.0.1. Nothing was saved.');
+                    }
+
+                    // Delta vs the snapshot taken when this screen opened,
+                    // applied onto the freshest disk config (reload-before-write).
+                    const FIELD_MAP = {
+                        singleLock: 'singleAccountLock',
+                        pacerMs: 'pacerDelayMs',
+                        pacerJitterPct: 'pacerJitterPct',
+                        hourlyCap: 'hourlyAccountCap',
+                        sanitizePrompts: 'sanitizeClientPrompts',
+                        pauseOnVerify: 'pauseOnVerifyReq',
+                        keepAliveSec: 'keepAliveIdleSec',
+                        cooldownMs: 'switchAccountDelayMs',
+                        maxRetriesVal: 'maxRetries',
+                        proxyPoolEnabled: 'proxyPoolEnabled',
+                        proxyStrategy: 'proxyRotationStrategy',
+                        proxyFallbackDirect: 'proxyFallbackDirect',
+                        proxyTimeoutMs: 'proxyTimeoutMs',
+                        claudeDesktopSync: 'claudeDesktopSync',
+                        showTips: 'showTips',
+                        tipsDismissScope: 'tipsDismissScope',
+                        tipsScrollSpeed: 'tipsScrollSpeed',
+                        tipsHighContrast: 'tipsHighContrast',
+                        maskEmails: 'maskEmails',
+                        shimmerTitle: 'shimmerTitle',
+                        proxyPort: 'port',
+                        bindHost: 'bindHost',
+                        streamTimeoutSec: 'upstreamTimeoutSec',
+                        quotaTtlSec: 'quotaRefreshTtlSec',
+                        loginTimeoutSec: 'loginTimeoutSec',
+                        debugMode: 'debug'
                     };
-                    saveConfig({
-                        singleAccountLock: state.singleLock,
-                        pacerDelayMs: state.pacerMs,
-                        pacerJitterPct: state.pacerJitterPct,
-                        hourlyAccountCap: state.hourlyCap,
-                        sanitizeClientPrompts: state.sanitizePrompts,
-                        pauseOnVerifyReq: state.pauseOnVerify,
-                        keepAliveIdleSec: state.keepAliveSec,
-                        globalQuotaThreshold: state.quotaFloorPct / 100,
-                        weeklyQuotaThreshold: state.weeklyFloorPct / 100,
-                        accountSelection: accSel,
-                        switchAccountDelayMs: state.cooldownMs,
-                        maxRetries: state.maxRetriesVal,
-                        // Proxy IP Pool
-                        proxyPoolEnabled: state.proxyPoolEnabled,
-                        proxyRotationStrategy: state.proxyStrategy,
-                        proxyFallbackDirect: state.proxyFallbackDirect,
-                        proxyTimeoutMs: state.proxyTimeoutMs,
-                        // Claude Desktop
-                        claudeDesktopSync: state.claudeDesktopSync,
-                        // UI & Tips
-                        showTips: state.showTips,
-                        tipsDismissScope: state.tipsDismissScope,
-                        tipsScrollSpeed: state.tipsScrollSpeed,
-                        tipsHighContrast: state.tipsHighContrast,
-                        maskEmails: state.maskEmails,
-                        shimmerTitle: state.shimmerTitle,
-                        port: state.proxyPort,
-                        bindHost: state.bindHost,
-                        apiKey: state.secretKey,
-                        upstreamTimeoutSec: state.streamTimeoutSec,
-                        quotaRefreshTtlSec: state.quotaTtlSec,
-                        loginTimeoutSec: state.loginTimeoutSec,
-                        debug: state.debugMode
+                    let existingDiskKey = '';
+                    updateAtcConfig((fresh) => {
+                        existingDiskKey = typeof fresh.apiKey === 'string' ? fresh.apiKey : '';
+                        for (const [stateKey, configKey] of Object.entries(FIELD_MAP)) {
+                            if (state[stateKey] !== initialState[stateKey]) {
+                                fresh[configKey] = state[stateKey];
+                            }
+                        }
+                        if (state.quotaFloorPct !== initialState.quotaFloorPct) {
+                            fresh.globalQuotaThreshold = state.quotaFloorPct / 100;
+                        }
+                        if (state.weeklyFloorPct !== initialState.weeklyFloorPct) {
+                            fresh.weeklyQuotaThreshold = state.weeklyFloorPct / 100;
+                        }
+                        const accSelChanged =
+                            state.thresholdPct !== initialState.thresholdPct ||
+                            state.reqCap !== initialState.reqCap ||
+                            state.minStaySec !== initialState.minStaySec ||
+                            state.idleBreakSec !== initialState.idleBreakSec;
+                        if (accSelChanged) {
+                            const accSel = (fresh.accountSelection && typeof fresh.accountSelection === 'object')
+                                ? { ...fresh.accountSelection }
+                                : {};
+                            if (state.thresholdPct !== initialState.thresholdPct) accSel.stepThreshold = state.thresholdPct / 100;
+                            if (state.reqCap !== initialState.reqCap) accSel.requestThreshold = state.reqCap;
+                            if (state.minStaySec !== initialState.minStaySec) accSel.minStaySec = state.minStaySec;
+                            if (state.idleBreakSec !== initialState.idleBreakSec) accSel.idleBreakSec = state.idleBreakSec;
+                            fresh.accountSelection = accSel;
+                        }
+                        // apiKey is written ONLY when the user actually edited
+                        // the field. An untouched empty key stays empty; an
+                        // existing disk key is preserved by the delta merge.
+                        if (secretKeyEdited) {
+                            fresh.apiKey = state.secretKey;
+                        }
                     });
+                    const effectiveKey = secretKeyEdited ? state.secretKey : existingDiskKey;
 
                     tipsSessionOverride = null;
                     tipsVisible = state.showTips;
 
-                    const cs = readClaudeSettings();
-                    cs.env = cs.env || {};
-                    cs.env.ANTHROPIC_API_KEY = state.secretKey;
-                    cs.env.ANTHROPIC_BASE_URL = `http://localhost:${state.proxyPort}`;
-                    writeClaudeSettings(cs);
-
-                    if (state.claudeDesktopSync) {
-                        try {
-                            await syncClaudeDesktopIntegration({
-                                port: state.proxyPort,
-                                apiKey: state.secretKey
-                            });
-                        } catch {}
-                    }
-                    port = state.proxyPort;
+                    const errors = [];
+                    let claudeSynced = false;
                     try {
-                        await fetch(`http://127.0.0.1:${port}/reload`, {
+                        updateClaudeSettings((cs) => {
+                            if (pendingRestart) {
+                                // Daemon still listens on the old port: keep
+                                // Claude pointed there until `atc restart`.
+                                if (!cs.env.ANTHROPIC_BASE_URL) {
+                                    cs.env.ANTHROPIC_BASE_URL = `http://localhost:${daemonPortAtOpen}`;
+                                }
+                            } else {
+                                cs.env.ANTHROPIC_BASE_URL = `http://localhost:${state.proxyPort}`;
+                            }
+                            // Sync the key only when a real key exists.
+                            if (effectiveKey) {
+                                cs.env.ANTHROPIC_API_KEY = effectiveKey;
+                            } else if (secretKeyEdited) {
+                                delete cs.env.ANTHROPIC_API_KEY;
+                            }
+                        });
+                        claudeSynced = true;
+                    } catch (err) {
+                        errors.push(`Claude settings sync failed: ${err.message}`);
+                    }
+
+                    let desktopSynced = false;
+                    if (state.claudeDesktopSync && !pendingRestart && effectiveKey) {
+                        try {
+                            // syncClaudeDesktopIntegration reports failure via
+                            // { success: false, error } (e.g. invalid desktop
+                            // config, which readClaudeDesktopConfig throws on
+                            // internally) instead of throwing.
+                            const desktopRes = await syncClaudeDesktopIntegration({
+                                port: state.proxyPort,
+                                apiKey: effectiveKey
+                            });
+                            if (desktopRes?.success) {
+                                desktopSynced = true;
+                            } else {
+                                errors.push(`Claude Desktop sync failed: ${desktopRes?.error || 'unknown error'}`);
+                            }
+                        } catch (err) {
+                            errors.push(`Claude Desktop sync failed: ${err?.message || err}`);
+                        }
+                    }
+
+                    // Reload the daemon where it actually listens (old port
+                    // when a restart is pending), and verify the response.
+                    let reloaded = false;
+                    try {
+                        const res = await fetch(`http://127.0.0.1:${daemonPortAtOpen}/reload`, {
                             method: 'POST',
                             signal: AbortSignal.timeout(1500)
                         });
+                        reloaded = res.ok;
                     } catch {}
+                    if (!pendingRestart) port = state.proxyPort;
+
+                    return { pendingRestart, reloaded, claudeSynced, desktopSynced, errors, hasKey: !!effectiveKey };
                 }
 
                 await new Promise((resolve) => {
@@ -1537,6 +1824,10 @@ export async function runInteractiveDashboard(options = {}) {
                             const next = it.choices[(idx + 1) % it.choices.length];
                             state[it.key] = next.val;
                             notice = `${it.label} -> ${next.label}`;
+                        } else if (it.type === 'num' && it.key === 'proxyPort') {
+                            isFocusEditing = true;
+                            editBuffer = String(state[it.key] ?? '');
+                            notice = 'Type a port in 1024-65535, Enter to confirm';
                         } else if (it.type === 'num') {
                             if (Array.isArray(it.presets) && it.presets.length > 0) {
                                 const curVal = state[it.key];
@@ -1551,34 +1842,72 @@ export async function runInteractiveDashboard(options = {}) {
                             notice = `${it.label} -> ${formatItemDisplay(it)}`;
                         } else if (it.type === 'text') {
                             isFocusEditing = true;
-                            editBuffer = String(state[it.key] ?? '');
+                            // Never prefill the real secret; type a new key
+                            // (paste supported) or press Enter empty to keep it.
+                            editBuffer = '';
+                            notice = 'Type/paste a new Secret API Key, Enter to confirm (empty Enter keeps current key)';
+                        }
+                    }
+
+                    let saving = false;
+                    async function doSaveAndExit() {
+                        if (saving) return;
+                        saving = true;
+                        try {
+                            saveResult = await saveAllSettings();
+                            settingsOutcome = 'saved';
+                            cleanup();
+                            resolve();
+                        } catch (err) {
+                            // Nothing was saved (e.g. corrupt config): stay on
+                            // this screen and show the real error.
+                            saving = false;
+                            notice = `Save failed: ${sanitizeTerminalText(err?.message || err)}`;
+                            renderScreen();
                         }
                     }
 
                     function onKey(str, key) {
-                        if (!key) return;
+                        if (!key || saving) return;
                         const rows = getVisibleRows();
                         const cur = rows[rowIdx];
 
                         if (isFocusEditing) {
-                            if (key.name === 'escape') {
+                            if (key.name === 'escape' || (key.ctrl && key.name === 'c')) {
                                 isFocusEditing = false;
                                 editBuffer = '';
+                                notice = 'Edit cancelled.';
                                 renderScreen();
                                 return;
                             }
                             if (key.name === 'return' || key.name === 'enter') {
                                 if (cur.type === 'text') {
-                                    state[cur.key] = editBuffer.trim() || 'atc-local-key';
+                                    const typed = editBuffer.trim();
+                                    if (typed) {
+                                        state[cur.key] = typed;
+                                        if (cur.key === 'secretKey') secretKeyEdited = true;
+                                        notice = `Updated ${cur.label} -> ${formatItemDisplay(cur)}`;
+                                    } else {
+                                        notice = `${cur.label} unchanged (${formatItemDisplay(cur)})`;
+                                    }
+                                } else if (cur.type === 'num' && cur.key === 'proxyPort') {
+                                    const parsedPort = parsePort(editBuffer.trim(), { min: 1024, max: 65535 });
+                                    if (!parsedPort) {
+                                        notice = `Invalid port "${editBuffer.trim()}": enter an integer in 1024-65535`;
+                                        renderScreen();
+                                        return; // stay editing so the user can fix it
+                                    }
+                                    state[cur.key] = parsedPort;
+                                    notice = `Updated ${cur.label} -> ${formatItemDisplay(cur)} (applies after atc restart)`;
                                 } else if (cur.type === 'num' && editBuffer.trim() !== '') {
                                     const parsed = parseInt(editBuffer.trim(), 10);
                                     if (!Number.isNaN(parsed)) {
                                         state[cur.key] = Math.max(cur.min, Math.min(cur.max, parsed));
                                     }
+                                    notice = `Updated ${cur.label} -> ${formatItemDisplay(cur)}`;
                                 }
                                 isFocusEditing = false;
                                 editBuffer = '';
-                                notice = `Updated ${cur.label} -> ${formatItemDisplay(cur)}`;
                                 renderScreen();
                                 return;
                             }
@@ -1588,20 +1917,39 @@ export async function runInteractiveDashboard(options = {}) {
                                 return;
                             }
                             if (cur.type === 'text') {
-                                if (str && /^[a-zA-Z0-9_\-\.]$/.test(str) && editBuffer.length < 64) {
-                                    editBuffer += str;
-                                    renderScreen();
+                                // Wide printable set (paste-friendly): API keys
+                                // may contain +, /, =, ~, etc. Control chars rejected.
+                                if (str && !key.ctrl && !key.meta) {
+                                    const cleaned = str.replace(/[^\x21-\x7e]/g, '');
+                                    if (cleaned) {
+                                        editBuffer = (editBuffer + cleaned).slice(0, 256);
+                                        renderScreen();
+                                    }
                                 }
-                            } else if (/^[0-9]$/.test(str) && editBuffer.length < 6) {
-                                editBuffer += str;
+                            } else if (str && /^[0-9]+$/.test(str) && editBuffer.length < 6) {
+                                editBuffer = (editBuffer + str).slice(0, 6);
                                 renderScreen();
                             }
                             return;
                         }
 
-                        if (key.name === 'escape' || (key.ctrl && key.name === 'c') || (key.ctrl && key.name === 's')) {
+                        if (key.name === 'escape' || (key.ctrl && key.name === 'c')) {
+                            // Cancel: discard every change on this screen.
+                            settingsOutcome = 'cancelled';
                             cleanup();
-                            saveAllSettings().finally(resolve);
+                            resolve();
+                            return;
+                        }
+                        if (key.ctrl && key.name === 's') {
+                            void doSaveAndExit();
+                            return;
+                        }
+                        // Typing a digit on a numeric row starts manual entry
+                        // (this is how the port is typed instead of cycled).
+                        if (cur?.type === 'num' && str && /^[0-9]$/.test(str) && !key.ctrl && !key.meta) {
+                            isFocusEditing = true;
+                            editBuffer = str;
+                            renderScreen();
                             return;
                         }
 
@@ -1669,8 +2017,7 @@ export async function runInteractiveDashboard(options = {}) {
                                 return;
                             }
                             if (cur.id === 'save') {
-                                cleanup();
-                                saveAllSettings().finally(resolve);
+                                void doSaveAndExit();
                             }
                         }
                     }
@@ -1684,29 +2031,57 @@ export async function runInteractiveDashboard(options = {}) {
                     renderScreen();
                 });
 
-                setStatus('Saved Engine Settings & synced live daemon.', 2200);
+                if (settingsOutcome === 'cancelled') {
+                    setStatus('Settings discarded — no changes were saved.', 2200);
+                } else if (saveResult?.pendingRestart) {
+                    const syncNote = saveResult.errors.length ? ` Sync warnings: ${saveResult.errors.join('; ')}` : '';
+                    setStatus(`Settings saved, but port/bind changed: run \`atc restart\` to apply. Claude settings still point to the old port until the daemon restarts there.${syncNote}`, 6000);
+                } else if (saveResult?.errors?.length) {
+                    setStatus(`Settings saved to config, but sync had errors: ${saveResult.errors.join('; ')}`, 6000);
+                } else if (saveResult && !saveResult.reloaded) {
+                    setStatus('Settings saved to disk (daemon did not acknowledge reload — it may be offline).', 4000);
+                } else if (saveResult) {
+                    setStatus('Saved Engine Settings & synced live daemon.', 2200);
+                }
             });
         }
 
         async function applyStrategyChoice(nextObj) {
-            reloadConfig();
-            currentStrategy = nextObj.id;
-            const accSel = { ...(config.accountSelection || {}), strategy: currentStrategy };
-            const updates = { accountSelection: accSel };
-            if (currentStrategy === 'locked') {
-                updates.singleAccountLock = true;
-            } else if (config?.singleAccountLock) {
-                updates.singleAccountLock = false;
-            }
-            saveConfig(updates);
             try {
-                await fetch(`http://127.0.0.1:${port}/reload`, {
+                updateAtcConfig((fresh) => {
+                    const accSel = (fresh.accountSelection && typeof fresh.accountSelection === 'object')
+                        ? { ...fresh.accountSelection }
+                        : {};
+                    accSel.strategy = nextObj.id;
+                    fresh.accountSelection = accSel;
+                    if (nextObj.id === 'locked') {
+                        fresh.singleAccountLock = true;
+                    } else if (fresh.singleAccountLock) {
+                        fresh.singleAccountLock = false;
+                    }
+                });
+            } catch (err) {
+                items = getItems();
+                setStatus(`Failed to save Load Balancer mode: ${err?.message || err}`, 4000);
+                return;
+            }
+            currentStrategy = nextObj.id;
+            let reloaded = false;
+            try {
+                const res = await fetch(`http://127.0.0.1:${port}/reload`, {
                     method: 'POST',
                     signal: AbortSignal.timeout(1500)
                 });
+                reloaded = res.ok;
             } catch {}
             items = getItems();
-            setStatus(`Load Balancer -> ${nextObj.label} [${nextObj.riskTag}]`, 2500);
+            clampSelectedIndex();
+            setStatus(
+                reloaded
+                    ? `Load Balancer -> ${nextObj.label} [${nextObj.riskTag}]`
+                    : `Load Balancer saved -> ${nextObj.label} [${nextObj.riskTag}] (daemon did not acknowledge reload)`,
+                2500
+            );
         }
 
         async function runCustomModeBuilderInline(initialProfile = null) {
@@ -1722,8 +2097,11 @@ export async function runInteractiveDashboard(options = {}) {
                 floorWeeklyPct: 15,
                 candidateOrder: 'highest-5h',
                 onUnavailable: 'failover'
-            });
-            const originalId = initialProfile ? slugifyProfileId(initialProfile.id || initialProfile.name) : null;
+            }, initialProfile?.id || null);
+            // Resolved (collision-free) id of the profile being edited, as
+            // assigned by listCustomProfiles in getStrategyCycle.
+            const originalId = initialProfile?.id || null;
+            const originalName = initialProfile?.name || null;
 
             const FIELDS = [
                 {
@@ -1812,6 +2190,7 @@ export async function runInteractiveDashboard(options = {}) {
             let fIdx = 0;
             let editingText = false;
             let bufText = '';
+            let builderNotice = '';
 
             function fmtVal(f) {
                 const v = draft[f.key];
@@ -1822,7 +2201,7 @@ export async function runInteractiveDashboard(options = {}) {
                     if (f.key === 'quotaStepPct' && v === 0) return 'Drain to Floor';
                     return `${v}${f.unit}`;
                 }
-                return String(v || '');
+                return sanitizeTerminalText(v || '');
             }
 
             let savedResult = null;
@@ -1873,7 +2252,11 @@ export async function runInteractiveDashboard(options = {}) {
                     }
 
                     const curF = FIELDS[fIdx];
-                    out += `\n  ${c.textMuted}Details:${c.reset} ${c.textNormal}${curF?.desc || ''}${c.reset}${c.clearToEndOfLine}\n`;
+                    if (builderNotice) {
+                        out += `\n  \x1b[38;5;214m▲ ${sanitizeTerminalText(builderNotice)}${c.reset}${c.clearToEndOfLine}\n`;
+                    } else {
+                        out += `\n  ${c.textMuted}Details:${c.reset} ${c.textNormal}${curF?.desc || ''}${c.reset}${c.clearToEndOfLine}\n`;
+                    }
                     if (editingText) {
                         out += `  ${c.textMuted}Type value  ·  [Backspace] Delete  ·  [Enter] Confirm  ·  [ESC] Cancel${c.reset}${c.clearToEndOfLine}${c.clearToEndOfScreen}`;
                     } else {
@@ -1912,9 +2295,12 @@ export async function runInteractiveDashboard(options = {}) {
                             return;
                         }
                         if (f.type === 'text') {
-                            if (str && str.length === 1 && !key.ctrl && !key.meta && bufText.length < 30) {
-                                bufText += str;
-                                renderBuilder();
+                            if (str && !key.ctrl && !key.meta) {
+                                const cleaned = sanitizeTerminalText(str).replace(/[\x00-\x1f\x7f]/g, '');
+                                if (cleaned) {
+                                    bufText = (bufText + cleaned).slice(0, 30);
+                                    renderBuilder();
+                                }
                             }
                         } else if (/^[0-9]$/.test(str) && bufText.length < 5) {
                             bufText += str;
@@ -1975,17 +2361,51 @@ export async function runInteractiveDashboard(options = {}) {
                             return;
                         }
                         if (f.id === 'save_profile') {
-                            const finalProfile = normalizeCustomProfile({
-                                ...draft,
-                                id: slugifyProfileId(draft.name)
-                            });
-                            const existingList = Array.isArray(config?.customModes) ? [...config.customModes] : [];
-                            const filtered = existingList.filter((item) => {
-                                const itemSlug = slugifyProfileId(item?.id || item?.name);
-                                return itemSlug !== finalProfile.id && (!originalId || itemSlug !== originalId);
-                            });
-                            filtered.push(finalProfile);
-                            saveConfig({ customModes: filtered });
+                            let finalProfile = null;
+                            try {
+                                updateAtcConfig((fresh) => {
+                                    const existingList = Array.isArray(fresh.customModes) ? fresh.customModes : [];
+                                    const resolvedExisting = listCustomProfiles(existingList);
+                                    // Locate the edited profile by its resolved
+                                    // id so a slug-colliding sibling is never
+                                    // removed or overwritten.
+                                    let originalIndex = originalId
+                                        ? resolvedExisting.findIndex((prof) => prof.id === originalId)
+                                        : -1;
+                                    if (originalIndex === -1 && originalId) {
+                                        const slugMatches = existingList
+                                            .map((item, i) => (slugifyProfileId(item?.id || item?.name) === slugifyProfileId(originalId) ? i : -1))
+                                            .filter((i) => i !== -1);
+                                        if (slugMatches.length === 1) originalIndex = slugMatches[0];
+                                    }
+                                    const others = existingList.filter((_, i) => i !== originalIndex);
+                                    let candidate = normalizeCustomProfile({
+                                        ...draft,
+                                        id: slugifyProfileId(draft.name)
+                                    });
+                                    if (originalIndex !== -1 && draft.name === originalName) {
+                                        // Unchanged name: keep the resolved id so
+                                        // a stored custom:<id> strategy reference
+                                        // keeps pointing at this profile.
+                                        candidate = normalizeCustomProfile(
+                                            { ...draft, id: resolvedExisting[originalIndex].id },
+                                            resolvedExisting[originalIndex].id
+                                        );
+                                    } else {
+                                        // New/renamed profile: resolve a
+                                        // collision-free id against the other
+                                        // profiles instead of overwriting a
+                                        // slug-colliding sibling.
+                                        candidate = listCustomProfiles([...others, candidate]).at(-1);
+                                    }
+                                    finalProfile = candidate;
+                                    fresh.customModes = [...others, candidate];
+                                });
+                            } catch (err) {
+                                builderNotice = err?.message || String(err);
+                                renderBuilder();
+                                return;
+                            }
                             savedResult = finalProfile;
                             process.stdin.removeListener('keypress', onBuilderKey);
                             resolve();
@@ -2020,6 +2440,7 @@ export async function runInteractiveDashboard(options = {}) {
                     ];
                 }
 
+                let pendingDeleteId = null;
                 let rows = buildRows();
                 const effectiveId = config?.singleAccountLock ? 'locked' : currentStrategy;
                 let selIdx = Math.max(0, rows.findIndex((s) => s.id === effectiveId));
@@ -2065,11 +2486,11 @@ export async function runInteractiveDashboard(options = {}) {
                     const wrapCols = Math.max(58, Math.min((process.stdout.columns || 88) - 6, 78));
                     out += `\n  \x1b[38;5;238m${'─'.repeat(74)}\x1b[0m\n`;
                     if (lbNotice) {
-                        out += `  \x1b[38;5;120m✓ ${lbNotice}\x1b[0m${c.clearToEndOfLine}\n`;
+                        out += `  \x1b[38;5;120m✓ ${sanitizeTerminalText(lbNotice)}\x1b[0m${c.clearToEndOfLine}\n`;
                     } else if (curSt?.riskTag) {
                         out += `  ${c.textMuted}Risk Profile:${c.reset} ${curSt.riskColor}[${curSt.riskTag}]${c.reset}${curSt.isCustom ? '  \x1b[38;5;244m([E] Edit Profile · [D] Delete Profile)\x1b[0m' : ''}${c.clearToEndOfLine}\n`;
                     }
-                    for (const dl of wrapPlainText(curSt?.desc || '', wrapCols)) {
+                    for (const dl of wrapPlainText(sanitizeTerminalText(curSt?.desc || ''), wrapCols)) {
                         out += `  ${c.textNormal}${dl}${c.reset}${c.clearToEndOfLine}\n`;
                     }
                     out += `\n  ${c.textMuted}[↑↓] Move · [Enter] Activate · [N] New Custom Profile · [E/D] Edit/Delete Custom · [ESC] Back${c.reset}${c.clearToEndOfLine}${c.clearToEndOfScreen}`;
@@ -2080,7 +2501,10 @@ export async function runInteractiveDashboard(options = {}) {
                     if (process.stdin.isTTY) process.stdin.setRawMode(true);
                     readline.emitKeypressEvents(process.stdin);
 
+                    let builderBusy = false;
                     async function launchBuilder(existing = null) {
+                        if (builderBusy || exited) return;
+                        builderBusy = true;
                         process.stdin.removeListener('keypress', onKey);
                         const saved = await runCustomModeBuilderInline(existing);
                         reloadConfig();
@@ -2090,10 +2514,13 @@ export async function runInteractiveDashboard(options = {}) {
                             const found = rows.find((r) => r.id === newId);
                             if (found) {
                                 chosen = found;
+                                builderBusy = false;
                                 resolve();
                                 return;
                             }
                         }
+                        builderBusy = false;
+                        if (exited) return;
                         activeSubScreenRender = renderScreen;
                         process.stdin.on('keypress', onKey);
                         process.stdout.write(c.clearScreen + c.cursorHome);
@@ -2102,6 +2529,15 @@ export async function runInteractiveDashboard(options = {}) {
 
                     function onKey(str, key) {
                         if (!key) return;
+                        if (pendingDeleteId && key.name === 'escape') {
+                            pendingDeleteId = null;
+                            lbNotice = 'Delete cancelled.';
+                            renderScreen();
+                            return;
+                        }
+                        if (pendingDeleteId && key.name !== 'd' && key.name !== 'backspace') {
+                            pendingDeleteId = null;
+                        }
                         if (key.name === 'escape' || key.name === 'q' || (key.ctrl && key.name === 'c')) {
                             process.stdin.removeListener('keypress', onKey);
                             resolve();
@@ -2129,19 +2565,38 @@ export async function runInteractiveDashboard(options = {}) {
                         }
                         if (!key.ctrl && !key.meta && (key.name === 'd' || key.name === 'backspace') && rows[selIdx]?.isCustom) {
                             const target = rows[selIdx];
-                            const remaining = (config?.customModes || []).filter(
-                                (p) => `custom:${slugifyProfileId(p?.id || p?.name)}` !== target.id
-                            );
-                            const updates = { customModes: remaining };
-                            if (currentStrategy === target.id) {
-                                currentStrategy = 'day-split';
-                                updates.accountSelection = { ...(config.accountSelection || {}), strategy: 'day-split' };
+                            if (pendingDeleteId !== target.id) {
+                                pendingDeleteId = target.id;
+                                lbNotice = `Delete custom profile "${target.label}"? Press D again to confirm, ESC to cancel.`;
+                                renderScreen();
+                                return;
                             }
-                            saveConfig(updates);
-                            reloadConfig();
-                            rows = buildRows();
-                            selIdx = Math.max(0, Math.min(selIdx, rows.length - 1));
-                            lbNotice = `Deleted custom profile "${target.label}"`;
+                            pendingDeleteId = null;
+                            try {
+                                let strategyReset = false;
+                                updateAtcConfig((fresh) => {
+                                    const list = Array.isArray(fresh.customModes) ? fresh.customModes : [];
+                                    const resolvedList = listCustomProfiles(list);
+                                    fresh.customModes = list.filter(
+                                        (_, i) => `custom:${resolvedList[i].id}` !== target.id
+                                    );
+                                    const freshStrategy = fresh.accountSelection?.strategy;
+                                    if (freshStrategy === target.id || currentStrategy === target.id) {
+                                        const accSel = (fresh.accountSelection && typeof fresh.accountSelection === 'object')
+                                            ? { ...fresh.accountSelection }
+                                            : {};
+                                        accSel.strategy = 'day-split';
+                                        fresh.accountSelection = accSel;
+                                        strategyReset = true;
+                                    }
+                                });
+                                if (strategyReset) currentStrategy = 'day-split';
+                                rows = buildRows();
+                                selIdx = Math.max(0, Math.min(selIdx, rows.length - 1));
+                                lbNotice = `Deleted custom profile "${target.label}"`;
+                            } catch (err) {
+                                lbNotice = `Delete failed: ${err?.message || err}`;
+                            }
                             renderScreen();
                             return;
                         }
@@ -2247,14 +2702,21 @@ export async function runInteractiveDashboard(options = {}) {
                         if (!key.ctrl && !key.meta && key.name === 'x') {
                             tipsVisible = !tipsVisible;
                             tipsSessionOverride = tipsVisible;
+                            let tipSaveError = null;
                             if (config?.tipsDismissScope === 'permanent' || (tipsVisible && config?.showTips === false)) {
-                                saveConfig({ showTips: tipsVisible });
+                                try {
+                                    updateAtcConfig((fresh) => { fresh.showTips = tipsVisible; });
+                                } catch (err) {
+                                    tipSaveError = err?.message || String(err);
+                                }
                             }
-                            bannerNotice = tipsVisible
+                            bannerNotice = tipSaveError
+                                ? `Could not save tip preference: ${tipSaveError}`
+                                : (tipsVisible
                                 ? 'Dashboard safety ribbon shown.'
                                 : (config?.tipsDismissScope === 'permanent'
                                     ? 'Safety ribbon hidden permanently (re-enable in Settings → Tab 3).'
-                                    : 'Safety ribbon hidden for this session.');
+                                    : 'Safety ribbon hidden for this session.'));
                             renderScreen();
                         }
                     }
@@ -2266,13 +2728,353 @@ export async function runInteractiveDashboard(options = {}) {
             });
         }
 
-        if (options && options.initialScreen === 'settings') {
-            setTimeout(() => {
-                openEngineSettings().catch(() => {});
-            }, 50);
-        }
+        const getAccountVerifyUrl = (acc) => {
+            if (!acc) return null;
+            if (acc.verifyUrl) return acc.verifyUrl;
+            const liveAcc = Array.isArray(proxyHealth?.accounts)
+                ? proxyHealth.accounts.find((a) => a.email === acc.email)
+                : null;
+            return liveAcc?.verifyUrl || null;
+        };
 
-        async function onKeypress(str, key) {
+        const doVerifyAccount = async (cur) => {
+            const verifyUrl = getAccountVerifyUrl(cur.account);
+            if (!verifyUrl) {
+                setStatus(`Account ${cur.accountIndex + 1} has no pending Google verification link.`, 2200);
+                return;
+            }
+            // spawn without a shell (xdg-open on Linux), http/https only.
+            const opened = openBrowser(verifyUrl);
+            if (opened) {
+                setStatus(`Opened Google verification link for Account ${cur.accountIndex + 1}.`, 2500);
+            } else {
+                setStatus(`Could not open browser for verification link: ${sanitizeTerminalText(verifyUrl).slice(0, 120)}`, 4000);
+            }
+        };
+
+        const doSwitchAccount = async (accountIndex, email) => {
+            const accNum = accountIndex + 1;
+            const label = email ? `Account ${accNum} (${sanitizeTerminalText(email)})` : `Account ${accNum}`;
+            let res;
+            try {
+                res = await switchAccount(accNum.toString());
+            } catch (err) {
+                setStatus(`Switch to ${label} failed: ${err?.message || err}`, 4000);
+                await refreshData();
+                items = getItems();
+                clampSelectedIndex();
+                render();
+                return false;
+            }
+            await refreshData();
+            items = getItems();
+            clampSelectedIndex();
+            const ok = interpretActionResult(res);
+            if (ok === false) {
+                setStatus(`Switch to ${label} was refused: ${res?.error || 'account is disabled or invalid'}.`, 4000);
+            } else if (ok === true) {
+                setStatus(`Switched to ${label}.`, 2500);
+            } else {
+                // Legacy undefined return: verify against refreshed state.
+                const nowActive = accountsData.accounts[accountsData.activeIndex];
+                const activeEmail = proxyHealth?.activeEmail || nowActive?.email;
+                if (email && activeEmail && activeEmail.toLowerCase() === String(email).toLowerCase()) {
+                    setStatus(`Switched to ${label}.`, 2500);
+                } else {
+                    setStatus(`Switch to ${label} did not take effect (active account unchanged).`, 4000);
+                }
+            }
+            render();
+            return ok !== false;
+        };
+
+        const doAddAccount = async () => {
+            const beforeEmails = new Set((accountsData.accounts || []).map((a) => String(a.email || '').toLowerCase()));
+            await runSubScreen(async () => {
+                let res;
+                let failure = null;
+                try {
+                    res = await loginAccount({ keepRawMode: true });
+                } catch (err) {
+                    failure = err;
+                }
+                const ok = failure ? false : interpretActionResult(res);
+                let addedEmail = res?.email || null;
+                if (ok === null) {
+                    // Legacy undefined return: check whether an account appeared.
+                    try {
+                        const after = await loadAccounts(ACCOUNT_CONFIG_PATH);
+                        const added = (after.accounts || []).find(
+                            (a) => !beforeEmails.has(String(a.email || '').toLowerCase())
+                        );
+                        addedEmail = added?.email || null;
+                    } catch {}
+                }
+                if (ok === true || (ok === null && addedEmail)) {
+                    console.log(`\n${c.actionGreen}✓ Account added${addedEmail ? `: ${sanitizeTerminalText(addedEmail)}` : ''}. Returning to dashboard in 1.5s...${c.reset}`);
+                    setStatus(`Account login completed${addedEmail ? `: ${addedEmail}` : ''}.`, 2500);
+                } else {
+                    const reason = failure?.message || res?.error || 'no new account was saved';
+                    console.log(`\n${c.statusDanger}✗ Account login did not complete: ${sanitizeTerminalText(reason)}${c.reset}`);
+                    setStatus(`Account login did not complete: ${reason}`, 4000);
+                }
+                await new Promise(r => setTimeout(r, 1500));
+            }, { lineMode: true });
+        };
+
+        const doReloginAccount = async (cur) => {
+            const accNum = cur.accountIndex + 1;
+            const targetEmail = cur.account.email;
+            await runSubScreen(async () => {
+                console.log(`${c.actionGreen}Re-authenticating Account ${accNum} (${sanitizeTerminalText(targetEmail)})...${c.reset}\n`);
+                let res;
+                let failure = null;
+                try {
+                    // Lock the login to this account; dashboard owns raw mode.
+                    res = await loginAccount({ targetEmail, keepRawMode: true });
+                } catch (err) {
+                    failure = err;
+                }
+                const ok = failure ? false : interpretActionResult(res);
+                let verified = ok === true;
+                if (ok === null) {
+                    try {
+                        const after = await loadAccounts(ACCOUNT_CONFIG_PATH);
+                        const acc = (after.accounts || []).find(
+                            (a) => String(a.email || '').toLowerCase() === String(targetEmail).toLowerCase()
+                        );
+                        verified = !!acc && !acc.isInvalid;
+                    } catch {}
+                }
+                if (verified) {
+                    console.log(`\n${c.actionGreen}✓ Re-authentication finished. Returning in 1.5s...${c.reset}`);
+                    setStatus(`Account ${accNum} (${targetEmail}) re-authentication completed.`, 2500);
+                } else {
+                    const reason = failure?.message || res?.error || 'account is still invalid';
+                    console.log(`\n${c.statusDanger}✗ Re-authentication failed: ${sanitizeTerminalText(reason)}${c.reset}`);
+                    setStatus(`Account ${accNum} re-authentication failed: ${reason}`, 4000);
+                }
+                await new Promise(r => setTimeout(r, 1500));
+            }, { lineMode: true });
+        };
+
+        const doToggleAccount = async (cur) => {
+            const accNum = cur.accountIndex + 1;
+            let res;
+            try {
+                res = await toggleAccount(accNum.toString());
+            } catch (err) {
+                setStatus(`Toggle Account ${accNum} failed: ${err?.message || err}`, 4000);
+                await refreshData();
+                items = getItems();
+                clampSelectedIndex();
+                render();
+                return;
+            }
+            await refreshData();
+            items = getItems();
+            clampSelectedIndex();
+            const ok = interpretActionResult(res);
+            if (ok === false) {
+                setStatus(`Toggle Account ${accNum} was refused: ${res?.error || 'unknown error'}.`, 4000);
+            } else if (res && typeof res === 'object' && typeof res.enabled === 'boolean') {
+                setStatus(`Account ${accNum} (${res.email || cur.account.email}): ${res.enabled ? 'enabled' : 'disabled'}.`, 2500);
+            } else if (typeof res === 'string' && res) {
+                setStatus(`Account ${accNum} (${cur.account.email}): ${sanitizeTerminalText(res)}.`, 2500);
+            } else {
+                // Legacy undefined: report the real refreshed state.
+                const acc = accountsData.accounts[cur.accountIndex];
+                const enabled = acc ? acc.enabled !== false : null;
+                setStatus(
+                    enabled === null
+                        ? `Account ${accNum} toggle result unknown.`
+                        : `Account ${accNum} (${cur.account.email}): ${enabled ? 'enabled' : 'disabled'}.`,
+                    2500
+                );
+            }
+            render();
+        };
+
+        const doDeleteAccount = async (cur) => {
+            const accNum = cur.accountIndex + 1;
+            const targetEmail = cur.account.email;
+            await runSubScreen(async () => {
+                console.log(`${c.statusDanger}Are you sure you want to delete Account ${accNum} (${sanitizeTerminalText(targetEmail)})?${c.reset}`);
+                const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+                const confirm = await new Promise(r => rl.question('Type "yes" to confirm deletion: ', r));
+                rl.close();
+                if (confirm.trim().toLowerCase() !== 'yes') {
+                    setStatus('Account deletion cancelled.', 2000);
+                    return;
+                }
+                let res;
+                let failure = null;
+                try {
+                    // Dashboard already asked for confirmation.
+                    res = await removeAccount(accNum.toString(), { force: true });
+                } catch (err) {
+                    failure = err;
+                }
+                const ok = failure ? false : interpretActionResult(res);
+                let gone = ok === true;
+                if (ok === null) {
+                    try {
+                        const after = await loadAccounts(ACCOUNT_CONFIG_PATH);
+                        gone = !(after.accounts || []).some(
+                            (a) => String(a.email || '').toLowerCase() === String(targetEmail).toLowerCase()
+                        );
+                    } catch {}
+                }
+                if (gone) {
+                    console.log(`\n${c.actionGreen}✓ Account deleted. Returning to dashboard in 1.5s...${c.reset}`);
+                    setStatus(`Deleted Account ${accNum} (${targetEmail}).`, 2500);
+                } else {
+                    const reason = failure?.message || res?.error || 'account is still present';
+                    console.log(`\n${c.statusDanger}✗ Delete failed: ${sanitizeTerminalText(reason)}${c.reset}`);
+                    setStatus(`Delete Account ${accNum} failed: ${reason}`, 4000);
+                }
+                await new Promise(r => setTimeout(r, 1500));
+            }, { lineMode: true });
+            clampSelectedIndex();
+        };
+
+        const openAccountActionsMenu = async (cur) => {
+            const acc = cur.account;
+            const accNum = cur.accountIndex + 1;
+            const verifyUrl = getAccountVerifyUrl(acc);
+            const isDisabled = acc.enabled === false;
+            let pickedAction = null;
+
+            await runSubScreen(async () => {
+                const menuItems = [
+                    {
+                        id: 'switch',
+                        keyHint: 'Enter',
+                        label: cur.isCurrent ? 'Keep as Active Account (Current)' : 'Set as Active Account',
+                        desc: 'Route proxy traffic through this account immediately'
+                    },
+                    {
+                        id: 'relogin',
+                        keyHint: 'R',
+                        label: 'Re-login via Google OAuth',
+                        desc: 'Open Google sign-in in browser to refresh an expired or revoked token'
+                    },
+                    {
+                        id: 'toggle',
+                        keyHint: 'T',
+                        label: isDisabled ? 'Enable Account in Pool' : 'Disable Account in Pool',
+                        desc: isDisabled
+                            ? 'Resume routing requests to this account'
+                            : 'Temporarily pause this account without deleting its saved token'
+                    },
+                    {
+                        id: 'verify',
+                        keyHint: 'V',
+                        label: verifyUrl ? 'Open Google Verification Link (Pending!)' : 'Open Google Verification Link (None Pending)',
+                        desc: verifyUrl
+                            ? `Open Google security / Terms check URL in browser to clear [verify-req]: ${sanitizeTerminalText(verifyUrl).slice(0, 100)}`
+                            : 'No verification challenge is currently flagged on this account'
+                    },
+                    {
+                        id: 'delete',
+                        keyHint: 'D',
+                        label: 'Delete Account from atc',
+                        danger: true,
+                        desc: 'Permanently remove this account from accounts.json (asks confirmation)'
+                    },
+                    {
+                        id: 'cancel',
+                        keyHint: 'ESC',
+                        label: 'Back to Dashboard',
+                        desc: 'Return without making changes'
+                    }
+                ];
+
+                let selIdx = 0;
+
+                function renderMenu() {
+                    let out = c.cursorHome;
+                    out += drawHeaderBox(`Manage Account #${accNum}`, 76);
+                    out += `  ${c.textMuted}Email:${c.reset} \x1b[1;38;5;255m${sanitizeTerminalText(acc.email)}${c.reset}${cur.isCurrent ? ` ${c.statusCurrent}[current]${c.reset}` : ''}${c.clearToEndOfLine}\n\n`;
+
+                    for (let i = 0; i < menuItems.length; i++) {
+                        const mi = menuItems[i];
+                        const isSel = i === selIdx;
+                        const pointer = isSel ? `  \x1b[1;38;5;48m> ` : `  \x1b[38;5;240m· `;
+                        const keyBadge = `\x1b[38;5;245m[${mi.keyHint}]\x1b[0m`;
+                        let labelStr = '';
+                        if (mi.danger) {
+                            labelStr = isSel
+                                ? `\x1b[1;38;5;203m${mi.label.padEnd(44, ' ')}${c.reset}`
+                                : `\x1b[38;5;167m${mi.label.padEnd(44, ' ')}${c.reset}`;
+                        } else {
+                            labelStr = isSel
+                                ? `\x1b[1;38;5;255m${mi.label.padEnd(44, ' ')}${c.reset}`
+                                : `\x1b[38;5;250m${mi.label.padEnd(44, ' ')}${c.reset}`;
+                        }
+                        out += `${pointer}${labelStr} ${keyBadge}${c.clearToEndOfLine}\n`;
+                    }
+
+                    const curMi = menuItems[selIdx];
+                    out += `\n  \x1b[38;5;238m${'─'.repeat(76)}\x1b[0m${c.clearToEndOfLine}\n`;
+                    out += `  ${c.textMuted}Details:${c.reset} ${c.textNormal}${sanitizeTerminalText(curMi.desc)}${c.reset}${c.clearToEndOfLine}\n`;
+                    out += `  ${c.textMuted}[↑↓] Move  ·  [Enter] Run Action  ·  [R/T/V/D] Direct Shortcut  ·  [ESC] Back${c.reset}${c.clearToEndOfLine}${c.clearToEndOfScreen}`;
+                    process.stdout.write(out);
+                }
+
+                await new Promise((resolve) => {
+                    function onKey(str, key) {
+                        if (!key) return;
+                        if (key.name === 'escape' || key.name === 'q' || key.name === 'space' || (key.ctrl && key.name === 'c')) {
+                            process.stdin.removeListener('keypress', onKey);
+                            resolve();
+                            return;
+                        }
+                        if (key.name === 'up' || key.name === 'k') {
+                            selIdx = (selIdx - 1 + menuItems.length) % menuItems.length;
+                            renderMenu();
+                            return;
+                        }
+                        if (key.name === 'down' || key.name === 'j') {
+                            selIdx = (selIdx + 1) % menuItems.length;
+                            renderMenu();
+                            return;
+                        }
+                        if (!key.ctrl && !key.meta && ['r', 't', 'v', 'd'].includes(key.name)) {
+                            const map = { r: 'relogin', t: 'toggle', v: 'verify', d: 'delete' };
+                            pickedAction = map[key.name];
+                            process.stdin.removeListener('keypress', onKey);
+                            resolve();
+                            return;
+                        }
+                        if (key.name === 'return' || key.name === 'enter') {
+                            pickedAction = menuItems[selIdx].id;
+                            process.stdin.removeListener('keypress', onKey);
+                            resolve();
+                        }
+                    }
+
+                    activeSubScreenRender = renderMenu;
+                    process.stdin.on('keypress', onKey);
+                    renderMenu();
+                });
+            });
+
+            if (!pickedAction || pickedAction === 'cancel') return;
+            if (pickedAction === 'switch') {
+            await doSwitchAccount(cur.accountIndex, acc.email);
+        } else if (pickedAction === 'relogin') {
+                await doReloginAccount(cur);
+            } else if (pickedAction === 'toggle') {
+                await doToggleAccount(cur);
+            } else if (pickedAction === 'verify') {
+                await doVerifyAccount(cur);
+            } else if (pickedAction === 'delete') {
+                await doDeleteAccount(cur);
+            }
+        };
+
+        async function handleKeypress(str, key) {
             if (!key) return;
 
             if ((key.ctrl && key.name === 'c') || key.name === 'q' || key.name === 'escape') {
@@ -2284,7 +3086,9 @@ export async function runInteractiveDashboard(options = {}) {
             if (key.ctrl && key.name === 'r') {
                 process.stdout.write(c.clearScreen + c.cursorHome);
                 await refreshData(true);
+                if (exited) return;
                 items = getItems();
+                clampSelectedIndex();
                 render();
                 return;
             }
@@ -2297,21 +3101,27 @@ export async function runInteractiveDashboard(options = {}) {
 
             // X: toggle safety tip ribbon (respects Settings -> Dismiss Key [X] Behavior)
             if (!key.ctrl && !key.meta && key.name === 'x') {
-                if (tipsVisible) {
-                    tipsVisible = false;
-                    tipsSessionOverride = false;
-                    if (config?.tipsDismissScope === 'permanent') {
-                        saveConfig({ showTips: false });
-                        setStatus('Tip ribbon disabled on startup (change anytime in Settings → Tab 3).', 2500);
-                    } else {
-                        setStatus('Tip ribbon hidden for this session (startup default in Settings → Tab 3).', 2500);
+                const nextVisible = !tipsVisible;
+                const mustPersist = nextVisible
+                    ? config?.showTips === false
+                    : config?.tipsDismissScope === 'permanent';
+                let saveError = null;
+                if (mustPersist) {
+                    try {
+                        updateAtcConfig((fresh) => { fresh.showTips = nextVisible; });
+                    } catch (err) {
+                        saveError = err?.message || String(err);
                     }
+                }
+                tipsVisible = nextVisible;
+                tipsSessionOverride = nextVisible;
+                if (saveError) {
+                    setStatus(`Tip ribbon ${nextVisible ? 'shown' : 'hidden'} for this session, but saving the preference failed: ${saveError}`, 4000);
+                } else if (!nextVisible && config?.tipsDismissScope === 'permanent') {
+                    setStatus('Tip ribbon disabled on startup (change anytime in Settings → Tab 3).', 2500);
+                } else if (!nextVisible) {
+                    setStatus('Tip ribbon hidden for this session (startup default in Settings → Tab 3).', 2500);
                 } else {
-                    tipsVisible = true;
-                    tipsSessionOverride = true;
-                    if (config?.showTips === false) {
-                        saveConfig({ showTips: true });
-                    }
                     setStatus('Safety tips ribbon shown.', 2000);
                 }
                 render();
@@ -2336,10 +3146,9 @@ export async function runInteractiveDashboard(options = {}) {
                 const accountItems = items.filter(it => it.type === 'account');
                 const target = accountItems.find(it => it.accountIndex === targetNum - 1);
                 if (target) {
-                    setStatus(`Switching to Account ${targetNum} (${target.account.email})...`, 2000);
-                    await switchAccount(targetNum.toString());
-                    await refreshData();
-                    items = getItems();
+                    await doSwitchAccount(target.accountIndex, target.account.email);
+                } else {
+                    setStatus(`No account #${targetNum} in the pool.`, 2000);
                     render();
                 }
                 return;
@@ -2387,12 +3196,7 @@ export async function runInteractiveDashboard(options = {}) {
                 if (!cur) return;
 
                 if (cur.type === 'account') {
-                    const accNum = cur.accountIndex + 1;
-                    setStatus(`Switching to Account ${accNum} (${cur.account.email})...`, 2000);
-                    await switchAccount(accNum.toString());
-                    await refreshData();
-                    items = getItems();
-                    render();
+                    await doSwitchAccount(cur.accountIndex, cur.account.email);
                     return;
                 }
 
@@ -2405,7 +3209,22 @@ export async function runInteractiveDashboard(options = {}) {
                     if (cur.id === 'custom_project') {
                         await runSubScreen(async () => {
                             reloadConfig();
-                            let customProj = config?.customProjectId || '';
+                            let customProj = sanitizeTerminalText(config?.customProjectId || '');
+                            let projSaveError = null;
+                            function persistCustomProject(value) {
+                                try {
+                                    updateAtcConfig((fresh) => {
+                                        if (value) fresh.customProjectId = value;
+                                        else delete fresh.customProjectId;
+                                    });
+                                    customProj = value;
+                                    projSaveError = null;
+                                    return true;
+                                } catch (err) {
+                                    projSaveError = err?.message || String(err);
+                                    return false;
+                                }
+                            }
                             let selectedIdx = 0;
                             let isEditingProj = false;
                             let projBuf = '';
@@ -2453,7 +3272,7 @@ export async function runInteractiveDashboard(options = {}) {
                                 out += `\n`;
                                 const curIt = projItems[selectedIdx];
                                 if (notice) {
-                                    out += `  \x1b[38;5;120m✓ ${notice}\x1b[0m${c.clearToEndOfLine}\n`;
+                                    out += `  \x1b[38;5;120m✓ ${sanitizeTerminalText(notice)}\x1b[0m${c.clearToEndOfLine}\n`;
                                 } else {
                                     out += `  ${c.textMuted}Info:${c.reset} ${c.textNormal}${curIt.desc}${c.reset}${c.clearToEndOfLine}\n`;
                                 }
@@ -2482,13 +3301,13 @@ export async function runInteractiveDashboard(options = {}) {
                                             isEditingProj = false;
                                             projBuf = '';
                                             if (trimmed && trimmed.toLowerCase() !== 'auto' && trimmed.toLowerCase() !== 'default') {
-                                                customProj = trimmed;
-                                                saveConfig({ customProjectId: trimmed });
-                                                notice = `Saved Custom GCP Project ID: ${trimmed}`;
+                                                notice = persistCustomProject(trimmed)
+                                                    ? `Saved Custom GCP Project ID: ${trimmed}`
+                                                    : `Save failed: ${projSaveError}`;
                                             } else {
-                                                customProj = '';
-                                                saveConfig({ customProjectId: undefined });
-                                                notice = 'Reset to automatic default project routing';
+                                                notice = persistCustomProject('')
+                                                    ? 'Reset to automatic default project routing'
+                                                    : `Save failed: ${projSaveError}`;
                                             }
                                             renderScreen();
                                             return;
@@ -2498,9 +3317,12 @@ export async function runInteractiveDashboard(options = {}) {
                                             renderScreen();
                                             return;
                                         }
-                                        if (str && str.length === 1 && !key.ctrl && !key.meta && projBuf.length < 48) {
-                                            projBuf += str;
-                                            renderScreen();
+                                        if (str && !key.ctrl && !key.meta) {
+                                            const cleaned = sanitizeTerminalText(str).replace(/[^a-zA-Z0-9._-]/g, '');
+                                            if (cleaned) {
+                                                projBuf = (projBuf + cleaned).slice(0, 48);
+                                                renderScreen();
+                                            }
                                         }
                                         return;
                                     }
@@ -2534,9 +3356,9 @@ export async function runInteractiveDashboard(options = {}) {
                                             return;
                                         }
                                         if (selectedIdx === 1) {
-                                            customProj = '';
-                                            saveConfig({ customProjectId: undefined });
-                                            notice = 'Reset to automatic default project routing';
+                                            notice = persistCustomProject('')
+                                                ? 'Reset to automatic default project routing'
+                                                : `Save failed: ${projSaveError}`;
                                             renderScreen();
                                             return;
                                         }
@@ -2552,13 +3374,22 @@ export async function runInteractiveDashboard(options = {}) {
                                 renderScreen();
                             });
 
+                            let projReloaded = false;
                             try {
-                                await fetch(`http://127.0.0.1:${port}/reload`, {
+                                const res = await fetch(`http://127.0.0.1:${port}/reload`, {
                                     method: 'POST',
                                     signal: AbortSignal.timeout(1500)
                                 });
+                                projReloaded = res.ok;
                             } catch {}
-                            setStatus(`Custom GCP Project set to: ${customProj || 'Default (auto)'}.`, 2000);
+                            if (projSaveError) {
+                                setStatus(`Custom GCP Project was NOT saved: ${projSaveError}`, 4000);
+                            } else {
+                                setStatus(
+                                    `Custom GCP Project set to: ${customProj || 'Default (auto)'}.${projReloaded ? '' : ' (daemon did not acknowledge reload)'}`,
+                                    2500
+                                );
+                            }
                         });
                         return;
                     }
@@ -2646,6 +3477,8 @@ export async function runInteractiveDashboard(options = {}) {
                              * step: 'client' | 'backend'
                              */
                             let editState = null;
+                            let pendingAliasDelete = null;
+                            let mappingSaveError = null;
 
                             function getCustomAliasEntries() {
                                 const mm = config.modelMapping || {};
@@ -2757,25 +3590,81 @@ export async function runInteractiveDashboard(options = {}) {
                                 ];
                             }
 
-                            function saveSlotMapping(envKey, clientModel, backendModel) {
-                                claudeSettings.env = claudeSettings.env || {};
-                                claudeSettings.env[envKey] = clientModel;
-                                writeClaudeSettings(claudeSettings);
+                            // Apply a modelMapping delta onto the freshest disk
+                            // config; reserved keys and alias collisions throw
+                            // before anything is written.
+                            function applyModelMappingDelta(mutator) {
+                                updateAtcConfig((fresh) => {
+                                    const mm = (fresh.modelMapping && typeof fresh.modelMapping === 'object' && !Array.isArray(fresh.modelMapping))
+                                        ? { ...fresh.modelMapping }
+                                        : {};
+                                    mutator(mm);
+                                    fresh.modelMapping = mm;
+                                });
+                            }
 
-                                const newMm = { ...(config.modelMapping || {}) };
-                                newMm[clientModel] = { mapping: backendModel };
-                                config.modelMapping = newMm;
-                                saveConfig({ modelMapping: newMm });
+                            function assertUsableModelKey(key) {
+                                if (!key) throw new Error('Model ID cannot be empty. Nothing was saved.');
+                                if (isReservedKey(key)) {
+                                    throw new Error(`"${key}" is a reserved name and cannot be used as a model alias. Nothing was saved.`);
+                                }
+                            }
+
+                            function saveSlotMapping(envKey, clientModel, backendModel) {
+                                assertUsableModelKey(clientModel);
+                                // Preflight both files so a corrupt one aborts
+                                // before the other is written.
+                                readClaudeSettings();
+                                const configPath = getAtcConfigPath();
+                                if (configPath) readJsonStrict(configPath, {});
+                                updateClaudeSettings((cs) => {
+                                    cs.env[envKey] = clientModel;
+                                });
+                                claudeSettings = readClaudeSettings();
+                                applyModelMappingDelta((mm) => {
+                                    mm[clientModel] = { mapping: backendModel };
+                                });
                             }
 
                             function saveCustomAlias(oldAlias, newAlias, backendModel) {
-                                const newMm = { ...(config.modelMapping || {}) };
-                                if (oldAlias && oldAlias !== newAlias) {
-                                    delete newMm[oldAlias];
+                                assertUsableModelKey(newAlias);
+                                applyModelMappingDelta((mm) => {
+                                    if (oldAlias !== newAlias &&
+                                        Object.prototype.hasOwnProperty.call(mm, newAlias)) {
+                                        throw new Error(`Alias "${newAlias}" already exists. Rename it or edit the existing alias; nothing was overwritten.`);
+                                    }
+                                    if (oldAlias && oldAlias !== newAlias) {
+                                        delete mm[oldAlias];
+                                    }
+                                    mm[newAlias] = { mapping: backendModel };
+                                });
+                            }
+
+                            function applyPreset(envUpdates, mmUpdates) {
+                                readClaudeSettings();
+                                const configPath = getAtcConfigPath();
+                                if (configPath) readJsonStrict(configPath, {});
+                                updateClaudeSettings((cs) => {
+                                    Object.assign(cs.env, envUpdates);
+                                });
+                                claudeSettings = readClaudeSettings();
+                                applyModelMappingDelta((mm) => {
+                                    Object.assign(mm, mmUpdates);
+                                });
+                            }
+
+                            /** Run a save; report success only when it really persisted. */
+                            function tryMappingSave(fn, successNotice) {
+                                try {
+                                    fn();
+                                    mappingSaveError = null;
+                                    notice = successNotice;
+                                    return true;
+                                } catch (err) {
+                                    mappingSaveError = err?.message || String(err);
+                                    notice = `Save failed: ${mappingSaveError}`;
+                                    return false;
                                 }
-                                newMm[newAlias] = { mapping: backendModel };
-                                config.modelMapping = newMm;
-                                saveConfig({ modelMapping: newMm });
                             }
 
                             function renderScreen() {
@@ -2832,33 +3721,33 @@ export async function runInteractiveDashboard(options = {}) {
                                         const col1Plain = padEndVisible(r.label, 20);
                                         const col1 = isSel ? `\x1b[1;38;5;255m${col1Plain}\x1b[0m` : `\x1b[38;5;250m${col1Plain}\x1b[0m`;
 
-                                        let col2Raw = `[${truncateVisible(r.clientModel, 24)}]`;
+                                        let col2Raw = `[${truncateVisible(sanitizeTerminalText(r.clientModel), 24)}]`;
                                         let col2Styled = isSel ? `\x1b[1;38;5;120m${col2Raw}\x1b[0m` : `\x1b[38;5;147m${col2Raw}\x1b[0m`;
                                         if (isEditingThis && editState.step === 'client') {
-                                            col2Raw = `[ ${truncateVisible(editState.clientBuf, 22)}_ ]`;
+                                            col2Raw = `[ ${truncateVisible(sanitizeTerminalText(editState.clientBuf), 22)}_ ]`;
                                             col2Styled = `\x1b[1;38;5;226;48;5;236m${col2Raw}\x1b[0m`;
                                         }
                                         const col2Pad = ' '.repeat(Math.max(1, 28 - col2Raw.length));
 
-                                        let col3Styled = `\x1b[38;5;242m→\x1b[0m \x1b[1;38;5;51m[${r.backendModel}]\x1b[0m`;
+                                        let col3Styled = `\x1b[38;5;242m→\x1b[0m \x1b[1;38;5;51m[${sanitizeTerminalText(r.backendModel)}]\x1b[0m`;
                                         if (isEditingThis && editState.step === 'backend') {
-                                            col3Styled = `\x1b[38;5;242m→\x1b[0m \x1b[1;38;5;226;48;5;236m[ ${editState.backendBuf}_ ]\x1b[0m`;
+                                            col3Styled = `\x1b[38;5;242m→\x1b[0m \x1b[1;38;5;226;48;5;236m[ ${sanitizeTerminalText(editState.backendBuf)}_ ]\x1b[0m`;
                                         }
 
                                         out += `${pointer}${col1}  ${col2Styled}${col2Pad}${col3Styled}${c.clearToEndOfLine}\n`;
                                     } else if (r.type === 'alias' || r.type === 'new_alias_draft') {
                                         const isEditingThis = isSel && (editState?.mode === 'edit_alias' || editState?.mode === 'new_alias');
-                                        let col1Raw = `[${truncateVisible(r.alias || 'new-alias', 28)}]`;
+                                        let col1Raw = `[${truncateVisible(sanitizeTerminalText(r.alias || 'new-alias'), 28)}]`;
                                         let col1Styled = isSel ? `\x1b[1;38;5;255m${col1Raw}\x1b[0m` : `\x1b[38;5;147m${col1Raw}\x1b[0m`;
                                         if (isEditingThis && editState.step === 'client') {
-                                            col1Raw = `[ ${truncateVisible(editState.clientBuf, 26)}_ ]`;
+                                            col1Raw = `[ ${truncateVisible(sanitizeTerminalText(editState.clientBuf), 26)}_ ]`;
                                             col1Styled = `\x1b[1;38;5;226;48;5;236m${col1Raw}\x1b[0m`;
                                         }
                                         const col1Pad = ' '.repeat(Math.max(2, 33 - col1Raw.length));
 
-                                        let col2Styled = `\x1b[38;5;242m→\x1b[0m  \x1b[1;38;5;51m[${r.backendModel}]\x1b[0m`;
+                                        let col2Styled = `\x1b[38;5;242m→\x1b[0m  \x1b[1;38;5;51m[${sanitizeTerminalText(r.backendModel)}]\x1b[0m`;
                                         if (isEditingThis && editState.step === 'backend') {
-                                            col2Styled = `\x1b[38;5;242m→\x1b[0m  \x1b[1;38;5;226;48;5;236m[ ${editState.backendBuf}_ ]\x1b[0m`;
+                                            col2Styled = `\x1b[38;5;242m→\x1b[0m  \x1b[1;38;5;226;48;5;236m[ ${sanitizeTerminalText(editState.backendBuf)}_ ]\x1b[0m`;
                                         }
 
                                         out += `${pointer}${col1Styled}${col1Pad}${col2Styled}${c.clearToEndOfLine}\n`;
@@ -2888,15 +3777,19 @@ export async function runInteractiveDashboard(options = {}) {
                                 const curRow = rows[rowIdx];
                                 const wrapCols = Math.max(58, Math.min((process.stdout.columns || 88) - 6, 76));
                                 out += `\n`;
-                                if (editState) {
+                                if (editState && notice) {
+                                    // Validation errors (empty/reserved alias)
+                                    // must be visible while still editing.
+                                    out += `  \x1b[38;5;214m▲ ${sanitizeTerminalText(notice)}\x1b[0m${c.clearToEndOfLine}\n`;
+                                } else if (editState) {
                                     const stepMsg = editState.step === 'client'
                                         ? 'Step 1/2: Type Client / Alias Model ID and press [Enter] (or [ESC] to cancel)'
                                         : 'Step 2/2: Use [←/→] to pick a Google Backend or type custom model ID, then press [Enter]';
                                     out += `  \x1b[1;38;5;220m✎ ${stepMsg}\x1b[0m${c.clearToEndOfLine}\n`;
                                 } else if (notice) {
-                                    out += `  \x1b[38;5;120m✓ ${notice}\x1b[0m${c.clearToEndOfLine}\n`;
+                                    out += `  \x1b[38;5;120m✓ ${sanitizeTerminalText(notice)}\x1b[0m${c.clearToEndOfLine}\n`;
                                 } else if (curRow?.desc) {
-                                    for (const dl of wrapPlainText(curRow.desc, wrapCols)) {
+                                    for (const dl of wrapPlainText(sanitizeTerminalText(curRow.desc), wrapCols)) {
                                         out += `  ${c.textMuted}Info:${c.reset} ${c.textNormal}${dl}${c.reset}${c.clearToEndOfLine}\n`;
                                     }
                                 }
@@ -2950,7 +3843,11 @@ export async function runInteractiveDashboard(options = {}) {
                                                 const cleanedClient = editState.clientBuf.trim();
                                                 if (!cleanedClient) {
                                                     notice = 'Client Model ID cannot be empty.';
-                                                    editState = null;
+                                                    renderScreen();
+                                                    return;
+                                                }
+                                                if (isReservedKey(cleanedClient)) {
+                                                    notice = `"${cleanedClient}" is a reserved name and cannot be used as a model alias. Nothing was saved.`;
                                                     renderScreen();
                                                     return;
                                                 }
@@ -2963,22 +3860,27 @@ export async function runInteractiveDashboard(options = {}) {
                                             const finalClient = editState.clientBuf.trim();
                                             const finalBackend = editState.backendBuf.trim() || 'gemini-3.8-flash-high';
                                             if (editState.mode === 'edit_slot') {
-                                                saveSlotMapping(editState.envKey, finalClient, finalBackend);
-                                                notice = `Updated ${editState.envKey}: [${finalClient}] -> [${finalBackend}]`;
+                                                tryMappingSave(
+                                                    () => saveSlotMapping(editState.envKey, finalClient, finalBackend),
+                                                    `Updated ${editState.envKey}: [${finalClient}] -> [${finalBackend}]`
+                                                );
                                             } else {
-                                                saveCustomAlias(editState.origAlias || null, finalClient, finalBackend);
-                                                notice = `Saved custom alias: [${finalClient}] -> [${finalBackend}]`;
+                                                tryMappingSave(
+                                                    () => saveCustomAlias(editState.origAlias || null, finalClient, finalBackend),
+                                                    `Saved custom alias: [${finalClient}] -> [${finalBackend}]`
+                                                );
                                             }
                                             editState = null;
                                             renderScreen();
                                             return;
                                         }
-                                        if (str && str.length === 1 && !key.ctrl && !key.meta) {
-                                            if (editState.step === 'client' && editState.clientBuf.length < 44) {
-                                                editState.clientBuf += str;
+                                        if (str && !key.ctrl && !key.meta) {
+                                            const cleaned = sanitizeTerminalText(str).replace(/\s/g, '');
+                                            if (cleaned && editState.step === 'client') {
+                                                editState.clientBuf = (editState.clientBuf + cleaned).slice(0, 44);
                                                 renderScreen();
-                                            } else if (editState.step === 'backend' && editState.backendBuf.length < 44) {
-                                                editState.backendBuf += str;
+                                            } else if (cleaned && editState.step === 'backend') {
+                                                editState.backendBuf = (editState.backendBuf + cleaned).slice(0, 44);
                                                 renderScreen();
                                             }
                                         }
@@ -2986,12 +3888,25 @@ export async function runInteractiveDashboard(options = {}) {
                                     }
 
                                     if (key.ctrl && key.name === 'r') {
-                                        reloadConfig();
-                                        claudeSettings = readClaudeSettings();
-                                        claudeSettings.env = claudeSettings.env || {};
-                                        notice = 'Reloaded model mappings from disk.';
+                                        try {
+                                            reloadConfig();
+                                            claudeSettings = readClaudeSettings();
+                                            notice = 'Reloaded model mappings from disk.';
+                                        } catch (err) {
+                                            notice = `Reload failed: ${err?.message || err}`;
+                                        }
                                         renderScreen();
                                         return;
+                                    }
+
+                                    if (pendingAliasDelete && key.name === 'escape') {
+                                        pendingAliasDelete = null;
+                                        notice = 'Alias delete cancelled.';
+                                        renderScreen();
+                                        return;
+                                    }
+                                    if (pendingAliasDelete && key.name !== 'd' && key.name !== 'delete') {
+                                        pendingAliasDelete = null;
                                     }
 
                                     if (key.name === 'escape' || key.name === 'q' || (key.ctrl && key.name === 'c')) {
@@ -3050,6 +3965,7 @@ export async function runInteractiveDashboard(options = {}) {
                                     // Edit Model ID inline with 'e' / 'E'
                                     if ((str === 'e' || str === 'E') && curRow) {
                                         if (curRow.type === 'slot') {
+                                            notice = '';
                                             editState = {
                                                 mode: 'edit_slot',
                                                 step: 'client',
@@ -3061,6 +3977,7 @@ export async function runInteractiveDashboard(options = {}) {
                                             return;
                                         }
                                         if (curRow.type === 'alias') {
+                                            notice = '';
                                             editState = {
                                                 mode: 'edit_alias',
                                                 step: 'client',
@@ -3079,16 +3996,20 @@ export async function runInteractiveDashboard(options = {}) {
 
                                         if (curRow.type === 'slot') {
                                             const nextBackend = cycleBackendValue(curRow.backendModel, 1);
-                                            saveSlotMapping(curRow.envKey, curRow.clientModel, nextBackend);
-                                            notice = `${curRow.label}: [${curRow.clientModel}] -> [${nextBackend}]`;
+                                            tryMappingSave(
+                                                () => saveSlotMapping(curRow.envKey, curRow.clientModel, nextBackend),
+                                                `${curRow.label}: [${curRow.clientModel}] -> [${nextBackend}]`
+                                            );
                                             renderScreen();
                                             return;
                                         }
 
                                         if (curRow.type === 'alias') {
                                             const nextBackend = cycleBackendValue(curRow.backendModel, 1);
-                                            saveCustomAlias(curRow.alias, curRow.alias, nextBackend);
-                                            notice = `Alias [${curRow.alias}] -> [${nextBackend}]`;
+                                            tryMappingSave(
+                                                () => saveCustomAlias(curRow.alias, curRow.alias, nextBackend),
+                                                `Alias [${curRow.alias}] -> [${nextBackend}]`
+                                            );
                                             renderScreen();
                                             return;
                                         }
@@ -3107,71 +4028,28 @@ export async function runInteractiveDashboard(options = {}) {
                                         }
 
                                         if (curRow.id === 'preset_default') {
-                                            claudeSettings.env = claudeSettings.env || {};
-                                            claudeSettings.env.ANTHROPIC_MODEL = 'claude-sonnet-5-5';
-                                            claudeSettings.env.ANTHROPIC_DEFAULT_OPUS_MODEL = 'claude-opus-5-5';
-                                            claudeSettings.env.ANTHROPIC_DEFAULT_SONNET_MODEL = 'claude-sonnet-5-5';
-                                            claudeSettings.env.ANTHROPIC_DEFAULT_HAIKU_MODEL = 'claude-haiku-5-5';
-                                            claudeSettings.env.CLAUDE_CODE_SUBAGENT_MODEL = 'claude-haiku-5-5';
-                                            writeClaudeSettings(claudeSettings);
-
-                                            const newMm = {
-                                                ...(config.modelMapping || {}),
-                                                'claude-opus-5-5': { mapping: 'gemini-3.8-pro' },
-                                                'claude-sonnet-5-5': { mapping: 'gemini-3.8-flash-high' },
-                                                'claude-haiku-5-5': { mapping: 'gemini-3.1-flash-lite' }
-                                            };
-                                            config.modelMapping = newMm;
-                                            saveConfig({ modelMapping: newMm });
-                                            notice = 'Applied Balanced Default Setup (Sonnet 5.5 -> Flash-High, Opus 5.5 -> 3.8-Pro)';
+                                            tryMappingSave(
+                                                () => applyPreset({ ANTHROPIC_MODEL: 'claude-sonnet-5-5', ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5', ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-5-5', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-haiku-5-5', CLAUDE_CODE_SUBAGENT_MODEL: 'claude-haiku-5-5' }, { 'claude-opus-5-5': { mapping: 'gemini-3.8-pro' }, 'claude-sonnet-5-5': { mapping: 'gemini-3.8-flash-high' }, 'claude-haiku-5-5': { mapping: 'gemini-3.1-flash-lite' } }),
+                                                'Applied Balanced Default Setup (Sonnet 5.5 -> Flash-High, Opus 5.5 -> 3.8-Pro)'
+                                            );
                                             renderScreen();
                                             return;
                                         }
 
                                         if (curRow.id === 'preset_flex') {
-                                            claudeSettings.env = claudeSettings.env || {};
-                                            claudeSettings.env.ANTHROPIC_MODEL = 'claude-3-7-sonnet-20250219';
-                                            claudeSettings.env.CLAUDE_CODE_SUBAGENT_MODEL = 'claude-3-5-haiku-20241022';
-                                            claudeSettings.env.ANTHROPIC_DEFAULT_OPUS_MODEL = 'claude-3-opus-20240229';
-                                            claudeSettings.env.ANTHROPIC_DEFAULT_SONNET_MODEL = 'claude-3-7-sonnet-20250219';
-                                            claudeSettings.env.ANTHROPIC_DEFAULT_HAIKU_MODEL = 'claude-3-5-haiku-20241022';
-                                            writeClaudeSettings(claudeSettings);
-
-                                            const newMm = {
-                                                ...(config.modelMapping || {}),
-                                                'claude-3-7-sonnet-20250219': { mapping: 'gemini-3.8-flash-high' },
-                                                'claude-3-5-sonnet-20241022': { mapping: 'gemini-3.8-flash-high' },
-                                                'claude-3-opus-20240229': { mapping: 'gemini-3.8-pro' },
-                                                'claude-3-5-haiku-20241022': { mapping: 'gemini-3.1-flash-lite' },
-                                                'claude-opus-5-5': { mapping: 'gemini-3.8-pro' },
-                                                'claude-sonnet-5-5': { mapping: 'gemini-3.8-flash-high' },
-                                                'claude-haiku-5-5': { mapping: 'gemini-3.1-flash-lite' }
-                                            };
-                                            config.modelMapping = newMm;
-                                            saveConfig({ modelMapping: newMm });
-                                            notice = 'Applied Flagship Flex Signatures (Claude 3.7 Sonnet & Claude 3 Opus)';
+                                            tryMappingSave(
+                                                () => applyPreset({ ANTHROPIC_MODEL: 'claude-3-7-sonnet-20250219', CLAUDE_CODE_SUBAGENT_MODEL: 'claude-3-5-haiku-20241022', ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-3-opus-20240229', ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-3-7-sonnet-20250219', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-3-5-haiku-20241022' }, { 'claude-3-7-sonnet-20250219': { mapping: 'gemini-3.8-flash-high' }, 'claude-3-5-sonnet-20241022': { mapping: 'gemini-3.8-flash-high' }, 'claude-3-opus-20240229': { mapping: 'gemini-3.8-pro' }, 'claude-3-5-haiku-20241022': { mapping: 'gemini-3.1-flash-lite' }, 'claude-opus-5-5': { mapping: 'gemini-3.8-pro' }, 'claude-sonnet-5-5': { mapping: 'gemini-3.8-flash-high' }, 'claude-haiku-5-5': { mapping: 'gemini-3.1-flash-lite' } }),
+                                                'Applied Flagship Flex Signatures (Claude 3.7 Sonnet & Claude 3 Opus)'
+                                            );
                                             renderScreen();
                                             return;
                                         }
 
                                         if (curRow.id === 'preset_pro') {
-                                            claudeSettings.env = claudeSettings.env || {};
-                                            claudeSettings.env.ANTHROPIC_MODEL = 'claude-opus-5-5';
-                                            claudeSettings.env.ANTHROPIC_DEFAULT_OPUS_MODEL = 'claude-opus-5-5';
-                                            claudeSettings.env.ANTHROPIC_DEFAULT_SONNET_MODEL = 'claude-sonnet-5-5';
-                                            claudeSettings.env.ANTHROPIC_DEFAULT_HAIKU_MODEL = 'claude-haiku-5-5';
-                                            claudeSettings.env.CLAUDE_CODE_SUBAGENT_MODEL = 'claude-haiku-5-5';
-                                            writeClaudeSettings(claudeSettings);
-
-                                            const newMm = {
-                                                ...(config.modelMapping || {}),
-                                                'claude-opus-5-5': { mapping: 'gemini-3.8-pro' },
-                                                'claude-sonnet-5-5': { mapping: 'gemini-3.8-pro' },
-                                                'claude-haiku-5-5': { mapping: 'gemini-3.8-flash-high' }
-                                            };
-                                            config.modelMapping = newMm;
-                                            saveConfig({ modelMapping: newMm });
-                                            notice = 'Applied Deep Reasoning Pro Setup (Main/Opus/Sonnet -> Gemini 3.8 Pro)';
+                                            tryMappingSave(
+                                                () => applyPreset({ ANTHROPIC_MODEL: 'claude-opus-5-5', ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5', ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-5-5', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-haiku-5-5', CLAUDE_CODE_SUBAGENT_MODEL: 'claude-haiku-5-5' }, { 'claude-opus-5-5': { mapping: 'gemini-3.8-pro' }, 'claude-sonnet-5-5': { mapping: 'gemini-3.8-pro' }, 'claude-haiku-5-5': { mapping: 'gemini-3.8-flash-high' } }),
+                                                'Applied Deep Reasoning Pro Setup (Main/Opus/Sonnet -> Gemini 3.8 Pro)'
+                                            );
                                             renderScreen();
                                             return;
                                         }
@@ -3186,10 +4064,12 @@ export async function runInteractiveDashboard(options = {}) {
                                                 'ANTHROPIC_CLAUDE_OPUS_MODEL',
                                                 'ANTHROPIC_CLAUDE_SONNET_MODEL'
                                             ];
-                                            claudeSettings.env = claudeSettings.env || {};
-                                            keys.forEach((k) => delete claudeSettings.env[k]);
-                                            writeClaudeSettings(claudeSettings);
-                                            notice = 'Cleared model override environment variables from ~/.claude/settings.json';
+                                            tryMappingSave(() => {
+                                                updateClaudeSettings((cs) => {
+                                                    keys.forEach((k) => delete cs.env[k]);
+                                                });
+                                                claudeSettings = readClaudeSettings();
+                                            }, 'Cleared model override environment variables from ~/.claude/settings.json');
                                             renderScreen();
                                             return;
                                         }
@@ -3217,12 +4097,20 @@ export async function runInteractiveDashboard(options = {}) {
                                     }
 
                                     if (!key.ctrl && !key.meta && (key.name === 'd' || key.name === 'delete') && curRow?.type === 'alias') {
-                                        const newMm = { ...(config.modelMapping || {}) };
-                                        delete newMm[curRow.alias];
-                                        config.modelMapping = newMm;
-                                        saveConfig({ modelMapping: newMm });
-                                        notice = `Removed custom alias [${curRow.alias}]`;
-                                        rowIdx = Math.max(0, rowIdx - 1);
+                                        if (pendingAliasDelete !== curRow.alias) {
+                                            pendingAliasDelete = curRow.alias;
+                                            notice = `Delete custom alias [${curRow.alias}]? Press D again to confirm, ESC to cancel.`;
+                                            renderScreen();
+                                            return;
+                                        }
+                                        pendingAliasDelete = null;
+                                        const aliasToDelete = curRow.alias;
+                                        const deleted = tryMappingSave(() => {
+                                            applyModelMappingDelta((mm) => {
+                                                delete mm[aliasToDelete];
+                                            });
+                                        }, `Removed custom alias [${aliasToDelete}]`);
+                                        if (deleted) rowIdx = Math.max(0, rowIdx - 1);
                                         process.stdout.write(c.clearScreen + c.cursorHome);
                                         renderScreen();
                                         return;
@@ -3234,13 +4122,24 @@ export async function runInteractiveDashboard(options = {}) {
                                 renderScreen();
                             });
 
+                            let mappingReloaded = false;
                             try {
-                                await fetch(`http://127.0.0.1:${port}/reload`, {
+                                const res = await fetch(`http://127.0.0.1:${port}/reload`, {
                                     method: 'POST',
                                     signal: AbortSignal.timeout(1500)
                                 });
+                                mappingReloaded = res.ok;
                             } catch {}
-                            setStatus('Model Mappings synced with Claude Code & live proxy daemon.', 2200);
+                            if (mappingSaveError) {
+                                setStatus(`Model Mappings: last save FAILED (${mappingSaveError}). Fix the file and retry.`, 5000);
+                            } else {
+                                setStatus(
+                                    mappingReloaded
+                                        ? 'Model Mappings synced with Claude Code & live proxy daemon.'
+                                        : 'Model Mappings saved to disk (daemon did not acknowledge reload).',
+                                    3000
+                                );
+                            }
                         });
                         return;
                     }
@@ -3254,28 +4153,21 @@ export async function runInteractiveDashboard(options = {}) {
                         if (proxyLimits && Array.isArray(proxyLimits.accounts)) {
                             for (const a of proxyLimits.accounts) limitsMap.set(a.email, a);
                         }
-                        let bestIdx = 1;
-                        let bestScore = -1;
-                        const tierWeight = { ultra: 30, pro: 20, plus: 10, free: 0 };
-                        accountsData.accounts.forEach((acc, i) => {
-                            if (!acc.enabled || acc.isInvalid) return;
-                            const live = liveMap.get(acc.email) || {};
-                            const lim = limitsMap.get(acc.email) || {};
-                            const tier = (lim.subscription?.tier || acc.subscription?.tier || 'free').toLowerCase();
-                            const high = live.models?.['gemini-3.8-flash-high'] || lim.models?.['gemini-3.8-flash-high'];
-                            const quotaScore = Math.round((high?.remainingFraction || 0.5) * 70);
-                            const bonus = tierWeight[tier] !== undefined ? tierWeight[tier] : 0;
-                            const totalScore = quotaScore + bonus;
-                            if (totalScore > bestScore) {
-                                bestScore = totalScore;
-                                bestIdx = i + 1;
-                            }
-                        });
-                        setStatus(`Switched to best account: Account ${bestIdx}.`, 2000);
-                        await switchAccount(bestIdx.toString());
-                        await refreshData();
-                        items = getItems();
-                        render();
+                        const bestIdx = pickBestAccountIndex(accountsData.accounts, liveMap, limitsMap);
+                        if (bestIdx === -1) {
+                            // Empty pool / nobody eligible: stay on the
+                            // dashboard, do not switch, do not exit.
+                            setStatus(
+                                accountsData.accounts.length === 0
+                                    ? 'No accounts in the pool yet — add an account first.'
+                                    : 'No eligible account to pick (all disabled or invalid).',
+                                3000
+                            );
+                            render();
+                            return;
+                        }
+                        const best = accountsData.accounts[bestIdx];
+                        await doSwitchAccount(bestIdx, best.email);
                         return;
                     }
 
@@ -3300,7 +4192,7 @@ export async function runInteractiveDashboard(options = {}) {
                                     reasonLower.includes('terms of service')
                                 );
                                 const isLimited = live.status === 'rate-limit' || live.status === 'rate-limited' || (live.rateLimitReset && live.rateLimitReset > Date.now());
-                                const isDisabled = !acc.enabled;
+                                const isDisabled = acc.enabled === false;
 
                                 if (isInvalid || hasVerifyUrl || isBanned || isLimited || isDisabled) {
                                     problems.push({
@@ -3345,8 +4237,8 @@ export async function runInteractiveDashboard(options = {}) {
                                     else if (p.isDisabled) badge = `${c.statusMuted}[disabled]${c.reset}`;
 
                                     const line = isSel
-                                        ? `\x1b[1;38;5;255mAccount ${p.index}: ${p.account.email}\x1b[0m  ${badge}`
-                                        : `\x1b[38;5;250mAccount ${p.index}: ${p.account.email}\x1b[0m  ${badge}`;
+                                        ? `\x1b[1;38;5;255mAccount ${p.index}: ${sanitizeTerminalText(p.account.email)}\x1b[0m  ${badge}`
+                                        : `\x1b[38;5;250mAccount ${p.index}: ${sanitizeTerminalText(p.account.email)}\x1b[0m  ${badge}`;
 
                                     out += `${pointer}${line}${c.clearToEndOfLine}\n`;
                                 }
@@ -3406,225 +4298,19 @@ export async function runInteractiveDashboard(options = {}) {
                     if (cur.id === 'reload_dashboard') {
                         process.stdout.write(c.clearScreen + c.cursorHome);
                         await refreshData(true);
+                        if (exited) return;
                         items = getItems();
+                        clampSelectedIndex();
                         render();
                         return;
                     }
 
                     if (cur.id === 'add_account') {
-                        await runSubScreen(async () => {
-                            await loginAccount();
-                            console.log(`\n${c.actionGreen}✓ Automatically returning to dashboard in 1.5s...${c.reset}`);
-                            await new Promise(r => setTimeout(r, 1500));
-                            setStatus('Account login completed.', 2000);
-                        }, { lineMode: true });
+                        await doAddAccount();
                         return;
                     }
                 }
             }
-
-            const getAccountVerifyUrl = (acc) => {
-                if (!acc) return null;
-                if (acc.verifyUrl) return acc.verifyUrl;
-                const liveAcc = Array.isArray(proxyHealth?.accounts)
-                    ? proxyHealth.accounts.find((a) => a.email === acc.email)
-                    : null;
-                return liveAcc?.verifyUrl || null;
-            };
-
-            const doVerifyAccount = async (cur) => {
-                const verifyUrl = getAccountVerifyUrl(cur.account);
-                if (verifyUrl) {
-                    try {
-                        const { exec } = await import('child_process');
-                        const startCmd = process.platform === 'win32' ? `start "" "${verifyUrl}"` : `open "${verifyUrl}"`;
-                        exec(startCmd);
-                        setStatus(`Opened Google verification link for Account ${cur.accountIndex + 1}.`, 2500);
-                    } catch {
-                        setStatus('Could not launch browser automatically. Verification URL is stored on account.', 2500);
-                    }
-                } else {
-                    setStatus(`Account ${cur.accountIndex + 1} has no pending Google verification link.`, 2200);
-                }
-            };
-
-            const doReloginAccount = async (cur) => {
-                const accNum = cur.accountIndex + 1;
-                await runSubScreen(async () => {
-                    console.log(`${c.actionGreen}Re-authenticating Account ${accNum} (${cur.account.email})...${c.reset}\n`);
-                    await loginAccount();
-                    console.log(`\n${c.actionGreen}✓ Re-authentication finished. Returning in 1.5s...${c.reset}`);
-                    await new Promise(r => setTimeout(r, 1500));
-                    setStatus(`Account ${accNum} re-authentication completed.`, 2000);
-                }, { lineMode: true });
-            };
-
-            const doToggleAccount = async (cur) => {
-                const accNum = cur.accountIndex + 1;
-                const newStatus = await toggleAccount(accNum.toString());
-                setStatus(`Account ${accNum} (${cur.account.email}): ${newStatus}.`, 2000);
-                await refreshData();
-                items = getItems();
-                render();
-            };
-
-            const doDeleteAccount = async (cur) => {
-                const accNum = cur.accountIndex + 1;
-                await runSubScreen(async () => {
-                    console.log(`${c.statusDanger}Are you sure you want to delete Account ${accNum} (${cur.account.email})?${c.reset}`);
-                    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-                    const confirm = await new Promise(r => rl.question('Type "yes" to confirm deletion: ', r));
-                    rl.close();
-                    if (confirm.trim().toLowerCase() === 'yes') {
-                        await removeAccount(accNum.toString());
-                        console.log(`\n${c.actionGreen}✓ Account deleted. Returning to dashboard in 1.5s...${c.reset}`);
-                        await new Promise(r => setTimeout(r, 1500));
-                        setStatus(`Deleted Account ${accNum}.`, 2000);
-                    } else {
-                        setStatus('Account deletion cancelled.', 2000);
-                    }
-                }, { lineMode: true });
-            };
-
-            const openAccountActionsMenu = async (cur) => {
-                const acc = cur.account;
-                const accNum = cur.accountIndex + 1;
-                const verifyUrl = getAccountVerifyUrl(acc);
-                const isDisabled = acc.enabled === false;
-                let pickedAction = null;
-
-                await runSubScreen(async () => {
-                    const menuItems = [
-                        {
-                            id: 'switch',
-                            keyHint: 'Enter',
-                            label: cur.isCurrent ? 'Keep as Active Account (Current)' : 'Set as Active Account',
-                            desc: 'Route proxy traffic through this account immediately'
-                        },
-                        {
-                            id: 'relogin',
-                            keyHint: 'R',
-                            label: 'Re-login via Google OAuth',
-                            desc: 'Open Google sign-in in browser to refresh an expired or revoked token'
-                        },
-                        {
-                            id: 'toggle',
-                            keyHint: 'T',
-                            label: isDisabled ? 'Enable Account in Pool' : 'Disable Account in Pool',
-                            desc: isDisabled
-                                ? 'Resume routing requests to this account'
-                                : 'Temporarily pause this account without deleting its saved token'
-                        },
-                        {
-                            id: 'verify',
-                            keyHint: 'V',
-                            label: verifyUrl ? 'Open Google Verification Link (Pending!)' : 'Open Google Verification Link (None Pending)',
-                            desc: verifyUrl
-                                ? 'Open Google security / Terms check URL in browser to clear [verify-req]'
-                                : 'No verification challenge is currently flagged on this account'
-                        },
-                        {
-                            id: 'delete',
-                            keyHint: 'D',
-                            label: 'Delete Account from atc',
-                            danger: true,
-                            desc: 'Permanently remove this account from accounts.json (asks confirmation)'
-                        },
-                        {
-                            id: 'cancel',
-                            keyHint: 'ESC',
-                            label: 'Back to Dashboard',
-                            desc: 'Return without making changes'
-                        }
-                    ];
-
-                    let selIdx = 0;
-
-                    function renderMenu() {
-                        let out = c.cursorHome;
-                        out += drawHeaderBox(`Manage Account #${accNum}`, 76);
-                        out += `  ${c.textMuted}Email:${c.reset} \x1b[1;38;5;255m${acc.email}${c.reset}${cur.isCurrent ? ` ${c.statusCurrent}[current]${c.reset}` : ''}${c.clearToEndOfLine}\n\n`;
-
-                        for (let i = 0; i < menuItems.length; i++) {
-                            const mi = menuItems[i];
-                            const isSel = i === selIdx;
-                            const pointer = isSel ? `  \x1b[1;38;5;48m> ` : `  \x1b[38;5;240m· `;
-                            const keyBadge = `\x1b[38;5;245m[${mi.keyHint}]\x1b[0m`;
-                            let labelStr = '';
-                            if (mi.danger) {
-                                labelStr = isSel
-                                    ? `\x1b[1;38;5;203m${mi.label.padEnd(44, ' ')}${c.reset}`
-                                    : `\x1b[38;5;167m${mi.label.padEnd(44, ' ')}${c.reset}`;
-                            } else {
-                                labelStr = isSel
-                                    ? `\x1b[1;38;5;255m${mi.label.padEnd(44, ' ')}${c.reset}`
-                                    : `\x1b[38;5;250m${mi.label.padEnd(44, ' ')}${c.reset}`;
-                            }
-                            out += `${pointer}${labelStr} ${keyBadge}${c.clearToEndOfLine}\n`;
-                        }
-
-                        const curMi = menuItems[selIdx];
-                        out += `\n  \x1b[38;5;238m${'─'.repeat(76)}\x1b[0m${c.clearToEndOfLine}\n`;
-                        out += `  ${c.textMuted}Details:${c.reset} ${c.textNormal}${curMi.desc}${c.reset}${c.clearToEndOfLine}\n`;
-                        out += `  ${c.textMuted}[↑↓] Move  ·  [Enter] Run Action  ·  [R/T/V/D] Direct Shortcut  ·  [ESC] Back${c.reset}${c.clearToEndOfLine}${c.clearToEndOfScreen}`;
-                        process.stdout.write(out);
-                    }
-
-                    await new Promise((resolve) => {
-                        function onKey(str, key) {
-                            if (!key) return;
-                            if (key.name === 'escape' || key.name === 'q' || key.name === 'space' || (key.ctrl && key.name === 'c')) {
-                                process.stdin.removeListener('keypress', onKey);
-                                resolve();
-                                return;
-                            }
-                            if (key.name === 'up' || key.name === 'k') {
-                                selIdx = (selIdx - 1 + menuItems.length) % menuItems.length;
-                                renderMenu();
-                                return;
-                            }
-                            if (key.name === 'down' || key.name === 'j') {
-                                selIdx = (selIdx + 1) % menuItems.length;
-                                renderMenu();
-                                return;
-                            }
-                            if (!key.ctrl && !key.meta && ['r', 't', 'v', 'd'].includes(key.name)) {
-                                const map = { r: 'relogin', t: 'toggle', v: 'verify', d: 'delete' };
-                                pickedAction = map[key.name];
-                                process.stdin.removeListener('keypress', onKey);
-                                resolve();
-                                return;
-                            }
-                            if (key.name === 'return' || key.name === 'enter') {
-                                pickedAction = menuItems[selIdx].id;
-                                process.stdin.removeListener('keypress', onKey);
-                                resolve();
-                            }
-                        }
-
-                        activeSubScreenRender = renderMenu;
-                        process.stdin.on('keypress', onKey);
-                        renderMenu();
-                    });
-                });
-
-                if (!pickedAction || pickedAction === 'cancel') return;
-                if (pickedAction === 'switch') {
-                    setStatus(`Switching to Account ${accNum} (${acc.email})...`, 2000);
-                    await switchAccount(accNum.toString());
-                    await refreshData();
-                    items = getItems();
-                    render();
-                } else if (pickedAction === 'relogin') {
-                    await doReloginAccount(cur);
-                } else if (pickedAction === 'toggle') {
-                    await doToggleAccount(cur);
-                } else if (pickedAction === 'verify') {
-                    await doVerifyAccount(cur);
-                } else if (pickedAction === 'delete') {
-                    await doDeleteAccount(cur);
-                }
-            };
 
             // Keyboard Shortcuts (guarded against Ctrl/Alt chord collisions such as Ctrl+D / Ctrl+R)
             if (!key.ctrl && !key.meta && (key.name === 'space' || key.name === 'a' || key.name === 'm')) {
@@ -3668,6 +4354,51 @@ export async function runInteractiveDashboard(options = {}) {
             }
         }
 
+        /*
+         * Key queue: async actions (refresh, switch, sub-screen) run one
+         * at a time so keys cannot race them, but rapid navigation keys
+         * are queued rather than dropped. Quit keys bypass the queue;
+         * `exited` then blocks any late render/cleanup from in-flight work.
+         */
+        async function drainKeyQueue() {
+            if (keyBusy) return;
+            keyBusy = true;
+            try {
+                while (keyQueue.length > 0 && !exited) {
+                    const { str, key } = keyQueue.shift();
+                    try {
+                        await handleKeypress(str, key);
+                    } catch (err) {
+                        setStatus(`Error: ${err?.message || err}`, 3000);
+                    }
+                }
+            } finally {
+                keyBusy = false;
+            }
+        }
+
+        function onKeypress(str, key) {
+            if (exited || !key) return;
+            if ((key.ctrl && key.name === 'c') || key.name === 'q' || key.name === 'escape') {
+                keyQueue.length = 0;
+                cleanupAndExit();
+                return;
+            }
+            keyQueue.push({ str, key });
+            void drainKeyQueue();
+        }
+
         process.stdin.on('keypress', onKeypress);
+
+        // `atc settings`: open Settings directly (no timer race with q/sub-screens).
+        if (options && options.initialScreen === 'settings' && !exited && !isSubScreenActive) {
+            keyBusy = true;
+            openEngineSettings()
+                .catch((err) => setStatus(`Error: ${err?.message || err}`, 3000))
+                .finally(() => {
+                    keyBusy = false;
+                    void drainKeyQueue();
+                });
+        }
     });
 }

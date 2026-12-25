@@ -38,9 +38,11 @@ function parseIdentityScrubEnv(raw) {
         .filter((rule) => rule && rule[0].length > 0);
 }
 
+// Env rules first so an operator can override a default term's replacement
+// (defaults applied first would already have rewritten the term away).
 const IDENTITY_SCRUB_RULES = [
-    ...DEFAULT_IDENTITY_SCRUB,
-    ...parseIdentityScrubEnv(process.env.ANTIGRAVITY_SCRUB_IDENTITY)
+    ...parseIdentityScrubEnv(process.env.ANTIGRAVITY_SCRUB_IDENTITY),
+    ...DEFAULT_IDENTITY_SCRUB
 ];
 
 function scrubClientIdentity(text) {
@@ -62,8 +64,8 @@ function scrubClientIdentity(text) {
  * @returns {Object} The Cloud Code API request payload
  */
 export function buildCloudCodeRequest(anthropicRequest, projectId, accountEmail) {
-    const model = (anthropicRequest.model || '').replace(/\[\d+[kmbKMB]?\]$/, '');
-    const googleRequest = convertAnthropicToGoogle(anthropicRequest);
+    const model = String(anthropicRequest?.model || '').replace(/\[\d+[kmbKMB]?\]$/, '');
+    const googleRequest = convertAnthropicToGoogle(anthropicRequest, { scope: accountEmail });
     delete googleRequest.stream;
 
     // Use stable session ID derived from first user message for cache continuity
@@ -72,9 +74,9 @@ export function buildCloudCodeRequest(anthropicRequest, projectId, accountEmail)
     // Use caller's system instructions directly without injecting synthetic preambles.
     // Scrub third-party AI product identities that trip cloudcode-pa's 429 filter.
     const systemParts = [];
-    if (googleRequest.systemInstruction && googleRequest.systemInstruction.parts) {
+    if (Array.isArray(googleRequest.systemInstruction?.parts)) {
         for (const part of googleRequest.systemInstruction.parts) {
-            if (part.text) {
+            if (typeof part?.text === 'string' && part.text) {
                 systemParts.push({ text: scrubClientIdentity(part.text) });
             }
         }

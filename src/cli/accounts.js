@@ -11,421 +11,419 @@
  *   node src/cli/accounts.js add      # Add new account(s)
  *   node src/cli/accounts.js list     # List all accounts
  *   node src/cli/accounts.js clear    # Remove all accounts
+ *
+ * Storage goes through account-manager/storage.js (atomic, 0600) via the
+ * strict wrappers in terminal-manager.js: a corrupt accounts.json aborts
+ * with a backup instead of being overwritten, every save reloads first and
+ * applies by email, and all account fields (enabled/isInvalid/verifyUrl/
+ * subscription/quota/manual apiKey/source) plus settings/activeIndex are
+ * preserved.
  */
 import '../utils/proxy.js';
 import { createInterface } from 'readline/promises';
 import { stdin, stdout } from 'process';
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
-import { dirname } from 'path';
-import { spawn } from 'child_process';
+import { fileURLToPath } from 'url';
+import { resolve } from 'path';
+import { realpathSync } from 'fs';
 import net from 'net';
-import { ACCOUNT_CONFIG_PATH, DEFAULT_PORT, MAX_ACCOUNTS } from '../constants.js';
+import { ACCOUNT_CONFIG_PATH, MAX_ACCOUNTS } from '../constants.js';
 import { config } from '../config.js';
 import {
     getAuthorizationUrl,
-    startCallbackServer,
+    prepareOAuthLogin,
     completeOAuthFlow,
     refreshAccessToken,
     getUserEmail,
     extractCodeFromInput
 } from '../auth/oauth.js';
-
-const SERVER_PORT = parseInt(process.env.ATC_PORT, 10) || config?.port || DEFAULT_PORT;
+import { openBrowser, activeIndexAfterRemoval } from './safe-fs.js';
+import {
+    getProxyPort,
+    isAtcHealthPayload,
+    loadAccountsStrict,
+    saveAccountsPreserving,
+    applyLoginResult,
+    validateOAuthState,
+    classifyProbeError,
+    isAccountEnabled
+} from './terminal-manager.js';
 
 /**
- * Check if the Antigravity Proxy server is running
- * Returns true if port is occupied
+ * Probe the proxy port on 127.0.0.1 (never "localhost", which may resolve
+ * to ::1 while the daemon binds IPv4).
+ * Returns:
+ *  - { state: 'free' }                       nothing listening
+ *  - { state: 'atc', health }                verified atc daemon (/health
+ *                                            carries pid + capabilities)
+ *  - { state: 'foreign' }                    port occupied by another app
+ *  - { state: 'unverified', health }         answered like atc but without
+ *                                            pid/capabilities (e.g. apiKey
+ *                                            mismatch on control endpoint)
  */
-function isServerRunning() {
-    return new Promise((resolve) => {
+export async function probeProxyPort(port = getProxyPort()) {
+    const occupied = await new Promise((resolve) => {
         const socket = new net.Socket();
         socket.setTimeout(1000);
-
-        socket.on('connect', () => {
-            socket.destroy();
-            resolve(true); // Server is running
-        });
-
-        socket.on('timeout', () => {
-            socket.destroy();
-            resolve(false);
-        });
-
-        socket.on('error', (err) => {
-            socket.destroy();
-            resolve(false); // Port free
-        });
-
-        socket.connect(SERVER_PORT, 'localhost');
+        socket.on('connect', () => { socket.destroy(); resolve(true); });
+        socket.on('timeout', () => { socket.destroy(); resolve(false); });
+        socket.on('error', () => { socket.destroy(); resolve(false); });
+        socket.connect(port, '127.0.0.1');
     });
+    if (!occupied) return { state: 'free', port };
+
+    try {
+        const headers = {};
+        if (config?.apiKey) {
+            headers['x-api-key'] = config.apiKey;
+            headers.Authorization = `Bearer ${config.apiKey}`;
+        }
+        const res = await fetch(`http://127.0.0.1:${port}/health`, {
+            headers,
+            signal: AbortSignal.timeout(2000)
+        });
+        const health = await res.json().catch(() => null);
+        if (res.ok && isAtcHealthPayload(health)) return { state: 'atc', port, health };
+        if (res.ok && health?.status === 'ok') return { state: 'unverified', port, health };
+        return { state: 'foreign', port };
+    } catch {
+        return { state: 'foreign', port };
+    }
 }
 
 /**
- * Enforce that server is stopped before proceeding
+ * Enforce that the atc server is stopped before mutating accounts directly.
+ * A foreign app on the port is reported clearly and does not block account
+ * management; a verified atc daemon does.
+ * Returns true when it is safe to proceed.
  */
 async function ensureServerStopped() {
-    const isRunning = await isServerRunning();
-    if (isRunning) {
+    const probe = await probeProxyPort();
+    if (probe.state === 'atc') {
         console.error(`
-\x1b[31mError: atc proxy server is currently running on port ${SERVER_PORT}.\x1b[0m
+\x1b[31mError: atc proxy server is currently running on 127.0.0.1:${probe.port} (pid ${probe.health.pid}).\x1b[0m
 
-Please stop the server before adding or managing accounts.
-This ensures that your account changes are loaded correctly when you restart the server.
+Please stop the server before adding or managing accounts here,
+so the daemon cannot overwrite your changes.
 `);
-        process.exit(1);
+        return false;
     }
+    if (probe.state === 'unverified') {
+        console.error(`
+\x1b[31mError: something on 127.0.0.1:${probe.port} answers /health like atc but could not be verified\x1b[0m
+(no pid/capabilities — possibly an apiKey mismatch). Stop it or fix the
+apiKey in config.json before managing accounts here.
+`);
+        return false;
+    }
+    if (probe.state === 'foreign') {
+        console.log(
+            `\n\x1b[33m⚠ Port ${probe.port} is occupied by another application (not atc). ` +
+            `Continuing: account changes are saved to disk and apply when atc next starts.\x1b[0m`
+        );
+    }
+    return true;
 }
 
 /**
- * Create readline interface
+ * Line reader with an internal queue: lines that arrive while we await
+ * something else (server probe, disk load) are buffered instead of being
+ * swallowed by readline, which matters for piped stdin. EOF resolves null
+ * so callers abort instead of hanging or defaulting into an OAuth flow.
  */
 function createRL() {
-    return createInterface({ input: stdin, output: stdout });
-}
-
-/**
- * Open URL in default browser
- */
-function openBrowser(url) {
-    const platform = process.platform;
-    let command;
-    let args;
-
-    if (platform === 'darwin') {
-        command = 'open';
-        args = [url];
-    } else if (platform === 'win32') {
-        command = 'cmd';
-        args = ['/c', 'start', '', url.replace(/&/g, '^&')];
-    } else {
-        command = 'xdg-open';
-        args = [url];
-    }
-
-    const child = spawn(command, args, { stdio: 'ignore', detached: true });
-    child.on('error', () => {
-        console.log('\n⚠ Could not open browser automatically.');
-        console.log('Please open this URL manually:', url);
+    const rl = createInterface({ input: stdin, output: stdout });
+    const queue = [];
+    const waiters = [];
+    let closed = false;
+    rl.on('line', (line) => {
+        const waiter = waiters.shift();
+        if (waiter) waiter(line);
+        else queue.push(line);
     });
-    child.unref();
+    rl.on('close', () => {
+        closed = true;
+        while (waiters.length) waiters.shift()(null);
+    });
+    return {
+        question(prompt) {
+            stdout.write(prompt);
+            if (queue.length) return Promise.resolve(queue.shift());
+            if (closed) return Promise.resolve(null);
+            return new Promise((resolve) => waiters.push(resolve));
+        },
+        close() { rl.close(); }
+    };
 }
 
-/**
- * Load existing accounts from config
- */
-function loadAccounts() {
-    try {
-        if (existsSync(ACCOUNT_CONFIG_PATH)) {
-            const data = readFileSync(ACCOUNT_CONFIG_PATH, 'utf-8');
-            const config = JSON.parse(data);
-            return config.accounts || [];
-        }
-    } catch (error) {
-        console.error('Error loading accounts:', error.message);
-    }
-    return [];
+async function ask(rl, prompt) {
+    const answer = await rl.question(prompt);
+    if (answer === null) throw new Error('Input closed before an answer was given; aborting.');
+    return answer;
 }
 
-/**
- * Save accounts to config
- */
-function saveAccounts(accounts, settings = {}) {
-    try {
-        const dir = dirname(ACCOUNT_CONFIG_PATH);
-        if (!existsSync(dir)) {
-            mkdirSync(dir, { recursive: true });
-        }
-
-        const config = {
-            accounts: accounts.map(acc => ({
-                email: acc.email,
-                source: 'oauth',
-                refreshToken: acc.refreshToken,
-                projectId: acc.projectId,
-                addedAt: acc.addedAt || new Date().toISOString(),
-                lastUsed: acc.lastUsed || null,
-                modelRateLimits: acc.modelRateLimits || {}
-            })),
-            settings: {
-                maxRetries: 5,
-                ...settings
-            },
-            activeIndex: 0
-        };
-
-        writeFileSync(ACCOUNT_CONFIG_PATH, JSON.stringify(config, null, 2));
-        console.log(`\n✓ Saved ${accounts.length} account(s) to ${ACCOUNT_CONFIG_PATH}`);
-    } catch (error) {
-        console.error('Error saving accounts:', error.message);
-        throw error;
-    }
-}
-
-/**
- * Display current accounts
- */
 function displayAccounts(accounts) {
     if (accounts.length === 0) {
         console.log('\nNo accounts configured.');
         return;
     }
-
     console.log(`\n${accounts.length} account(s) saved:`);
     accounts.forEach((acc, i) => {
-        // Check for any active model-specific rate limits
+        const tags = [];
+        if (!isAccountEnabled(acc)) tags.push('disabled');
+        if (acc.isInvalid) tags.push('invalid');
+        if (acc.source && acc.source !== 'oauth') tags.push(acc.source);
         const hasActiveLimit = Object.values(acc.modelRateLimits || {}).some(
             limit => limit.isRateLimited && limit.resetTime > Date.now()
         );
-        const status = hasActiveLimit ? ' (rate-limited)' : '';
-        console.log(`  ${i + 1}. ${acc.email}${status}`);
+        if (hasActiveLimit) tags.push('rate-limited');
+        console.log(`  ${i + 1}. ${acc.email}${tags.length ? ` (${tags.join(', ')})` : ''}`);
     });
 }
 
 /**
- * Add a new account via OAuth with automatic callback
+ * Persist an OAuth result: reload immediately before saving and apply by
+ * email, so concurrent changes are honoured. An existing account keeps its
+ * enabled state unless the user explicitly confirmed re-enabling it.
+ * With freshStart, the pool is replaced only after a successful login.
  */
-async function addAccount(existingAccounts) {
+async function persistLoginResult(result, { freshStart = false, enableExisting = false } = {}) {
+    const fresh = await loadAccountsStrict();
+    const base = freshStart ? [] : fresh.accounts;
+    const applied = applyLoginResult(base, result, { enableExisting });
+    if (!applied.ok) {
+        console.error(`\n✗ ${applied.error}`);
+        return applied;
+    }
+    const activeIndex = freshStart
+        ? 0
+        : Math.min(fresh.activeIndex || 0, Math.max(0, applied.accounts.length - 1));
+    await saveAccountsPreserving(applied.accounts, fresh.settings, activeIndex);
+    console.log(
+        applied.action === 'updated'
+            ? `\n✓ Updated existing account ${applied.email}${applied.enabled ? '' : ' (still disabled)'}`
+            : `\n✓ Successfully authenticated: ${applied.email}`
+    );
+    console.log(`✓ Saved ${applied.accounts.length} account(s) to ${ACCOUNT_CONFIG_PATH}`);
+    return applied;
+}
+
+/** Ask before re-enabling a disabled account that just re-logged in. */
+async function maybeConfirmEnable(rl, result) {
+    const { accounts } = await loadAccountsStrict();
+    const existing = accounts.find(
+        (a) => String(a.email || '').toLowerCase() === String(result.email || '').toLowerCase()
+    );
+    if (!existing || isAccountEnabled(existing)) return false;
+    const answer = await ask(rl, 
+        `\nAccount ${existing.email} is currently disabled. Re-enable it? [y/N]: `
+    );
+    return answer.trim().toLowerCase() === 'y' || answer.trim().toLowerCase() === 'yes';
+}
+
+async function addAccount() {
     console.log('\n=== Add Google Account ===\n');
-
-    // Generate authorization URL
-    const { url, verifier, state } = getAuthorizationUrl();
-
-    console.log('Opening browser for Google sign-in...');
-    console.log('(If browser does not open, copy this URL manually)\n');
-    console.log(`   ${url}\n`);
-
-    // Open browser
-    openBrowser(url);
-
-    const loginTimeoutSec = config?.loginTimeoutSec || 120;
+    const rawTimeout = Number(config?.loginTimeoutSec);
+    const loginTimeoutSec = Number.isInteger(rawTimeout) && rawTimeout > 0 ? rawTimeout : 120;
     const timeoutDesc = loginTimeoutSec >= 60 && loginTimeoutSec % 60 === 0
         ? `${loginTimeoutSec / 60}m`
         : `${loginTimeoutSec}s`;
 
-    // Start callback server and wait for code
-    console.log(`Waiting for authentication (timeout: ${timeoutDesc})...\n`);
+    // Bind the callback server FIRST (prepareOAuthLogin), so the auth URL
+    // carries the redirect_uri of the port actually bound — including a
+    // fallback port when the primary is occupied. The callback server
+    // validates `state` against the value issued here.
+    let login;
+    try {
+        login = await prepareOAuthLogin({ timeoutMs: loginTimeoutSec * 1000 });
+    } catch (error) {
+        console.error(`\n✗ ${error.message}`);
+        return null;
+    }
+    const { url, verifier, redirectUri, promise } = login;
+
+    console.log('Opening browser for Google sign-in...');
+    console.log('(If browser does not open, copy this URL manually)\n');
+    console.log(`   ${url}\n`);
+    if (!openBrowser(url)) {
+        console.log('⚠ Could not open browser automatically. Open the URL above manually.');
+    }
+    console.log(`Waiting for authentication on localhost:${login.port} (timeout: ${timeoutDesc})...\n`);
 
     try {
-        // startCallbackServer now returns { promise, abort }
-        const { promise } = startCallbackServer(state, loginTimeoutSec * 1000);
         const code = await promise;
-
         console.log('Received authorization code. Exchanging for tokens...');
-        const result = await completeOAuthFlow(code, verifier);
-
-        // Check if account already exists
-        const existing = existingAccounts.find(a => a.email === result.email);
-        if (existing) {
-            console.log(`\n⚠ Account ${result.email} already exists. Updating tokens.`);
-            existing.refreshToken = result.refreshToken;
-            // Note: projectId will be discovered and stored in refresh token on first use
-            existing.addedAt = new Date().toISOString();
-            return null; // Don't add duplicate
-        }
-
-        console.log(`\n✓ Successfully authenticated: ${result.email}`);
-        console.log('  Project will be discovered on first API request.');
-
-        return {
-            email: result.email,
-            refreshToken: result.refreshToken,
-            // Note: projectId stored in refresh token, not as separate field
-            addedAt: new Date().toISOString(),
-            modelRateLimits: {}
-        };
+        return await completeOAuthFlow(code, verifier, redirectUri);
     } catch (error) {
         console.error(`\n✗ Authentication failed: ${error.message}`);
         return null;
     }
 }
 
-/**
- * Add a new account via OAuth with manual code input (no-browser mode)
- * For headless servers without a desktop environment
- */
-async function addAccountNoBrowser(existingAccounts, rl) {
+async function addAccountNoBrowser(rl) {
+    // Manual flow: no local callback server, auth URL uses the primary
+    // redirect_uri and exchange uses that same default URI.
     console.log('\n=== Add Google Account (No-Browser Mode) ===\n');
-
-    // Generate authorization URL
-    const { url, verifier, state } = getAuthorizationUrl();
+    let url, verifier, state;
+    try {
+        ({ url, verifier, state } = getAuthorizationUrl());
+    } catch (error) {
+        console.error(`\n✗ ${error.message}`);
+        return null;
+    }
 
     console.log('Copy the following URL and open it in a browser on another device:\n');
     console.log(`   ${url}\n`);
     console.log('After signing in, you will be redirected to a localhost URL.');
-    console.log('Copy the ENTIRE redirect URL or just the authorization code.\n');
+    console.log('Copy the ENTIRE redirect URL (it contains the state parameter we must validate).\n');
 
-    const input = await rl.question('Paste the callback URL or authorization code: ');
+    const input = await ask(rl, 'Paste the callback URL: ');
 
     try {
         const { code, state: extractedState } = extractCodeFromInput(input);
-
-        // Validate state if present
-        if (extractedState && extractedState !== state) {
-            throw new Error('State mismatch detected. Aborting login for security reasons.');
-        }
-
+        validateOAuthState(extractedState, state);
         console.log('\nExchanging authorization code for tokens...');
-        const result = await completeOAuthFlow(code, verifier);
-
-        // Check if account already exists
-        const existing = existingAccounts.find(a => a.email === result.email);
-        if (existing) {
-            console.log(`\n⚠ Account ${result.email} already exists. Updating tokens.`);
-            existing.refreshToken = result.refreshToken;
-            // Note: projectId will be discovered and stored in refresh token on first use
-            existing.addedAt = new Date().toISOString();
-            return null; // Don't add duplicate
-        }
-
-        console.log(`\n✓ Successfully authenticated: ${result.email}`);
-        console.log('  Project will be discovered on first API request.');
-
-        return {
-            email: result.email,
-            refreshToken: result.refreshToken,
-            // Note: projectId stored in refresh token, not as separate field
-            addedAt: new Date().toISOString(),
-            modelRateLimits: {}
-        };
+        return await completeOAuthFlow(code, verifier);
     } catch (error) {
         console.error(`\n✗ Authentication failed: ${error.message}`);
         return null;
     }
 }
 
-/**
- * Interactive remove accounts flow
- */
 async function interactiveRemove(rl) {
     while (true) {
-        const accounts = loadAccounts();
+        const { accounts } = await loadAccountsStrict();
         if (accounts.length === 0) {
             console.log('\nNo accounts to remove.');
             return;
         }
-
         displayAccounts(accounts);
         console.log('\nEnter account number to remove (or 0 to cancel)');
 
-        const answer = await rl.question('> ');
-        const index = parseInt(answer, 10);
-
-        if (isNaN(index) || index < 0 || index > accounts.length) {
+        const answer = (await ask(rl, '> ')).trim();
+        if (!/^\d+$/.test(answer)) {
+            console.log('\n❌ Invalid selection (enter a whole number).');
+            continue;
+        }
+        const index = Number(answer);
+        if (index === 0) return;
+        if (index > accounts.length) {
             console.log('\n❌ Invalid selection.');
             continue;
         }
 
-        if (index === 0) {
-            return; // Exit
-        }
-
-        const removed = accounts[index - 1]; // 1-based to 0-based
-        const confirm = await rl.question(`\nAre you sure you want to remove ${removed.email}? [y/N]: `);
-
-        if (confirm.toLowerCase() === 'y') {
-            accounts.splice(index - 1, 1);
-            saveAccounts(accounts);
-            console.log(`\n✓ Removed ${removed.email}`);
+        const target = accounts[index - 1];
+        const confirm = await ask(rl, `\nAre you sure you want to remove ${target.email}? [y/N]: `);
+        if (confirm.trim().toLowerCase() === 'y' || confirm.trim().toLowerCase() === 'yes') {
+            // Reload and remove by email: the list may have changed meanwhile.
+            const fresh = await loadAccountsStrict();
+            const freshIdx = fresh.accounts.findIndex(
+                (a) => String(a.email || '').toLowerCase() === String(target.email).toLowerCase()
+            );
+            if (freshIdx === -1) {
+                console.log(`\n⚠ ${target.email} was already removed.`);
+            } else {
+                fresh.accounts.splice(freshIdx, 1);
+                const activeIndex = activeIndexAfterRemoval(
+                    fresh.activeIndex, freshIdx, fresh.accounts.length
+                );
+                await saveAccountsPreserving(fresh.accounts, fresh.settings, activeIndex);
+                console.log(`\n✓ Removed ${target.email}`);
+            }
         } else {
             console.log('\nCancelled.');
         }
 
-        const removeMore = await rl.question('\nRemove another account? [y/N]: ');
-        if (removeMore.toLowerCase() !== 'y') {
-            break;
-        }
+        const removeMore = await ask(rl, '\nRemove another account? [y/N]: ');
+        if (removeMore.trim().toLowerCase() !== 'y') break;
     }
 }
 
-/**
- * Interactive add accounts flow (Main Menu)
- * @param {Object} rl - readline interface
- * @param {boolean} noBrowser - if true, use manual code input mode
- */
 async function interactiveAdd(rl, noBrowser = false) {
     if (noBrowser) {
-        console.log('\n📋 No-browser mode: You will manually paste the authorization code.\n');
+        console.log('\n📋 No-browser mode: You will manually paste the callback URL.\n');
     }
 
-    const accounts = loadAccounts();
+    const { accounts } = await loadAccountsStrict();
+    let freshStart = false;
 
     if (accounts.length > 0) {
         displayAccounts(accounts);
-
-        const choice = await rl.question('\n(a)dd new, (r)emove existing, (f)resh start, or (e)xit? [a/r/f/e]: ');
-        const c = choice.toLowerCase();
+        const choice = await ask(rl, '\n(a)dd new, (r)emove existing, (f)resh start, or (e)xit? [a/r/f/e]: ');
+        const c = choice.trim().toLowerCase();
 
         if (c === 'r') {
             await interactiveRemove(rl);
-            return; // Return to main or exit? Given this is "add", we probably exit after sub-task.
+            return;
         } else if (c === 'f') {
-            console.log('\nStarting fresh - existing accounts will be replaced.');
-            accounts.length = 0;
+            const confirm = await ask(rl, 
+                `\nFresh start replaces all ${accounts.length} existing account(s) after a successful login. Continue? [y/N]: `
+            );
+            if (confirm.trim().toLowerCase() !== 'y' && confirm.trim().toLowerCase() !== 'yes') {
+                console.log('\nCancelled.');
+                return;
+            }
+            freshStart = true;
         } else if (c === 'a') {
             console.log('\nAdding to existing accounts.');
         } else if (c === 'e') {
             console.log('\nExiting...');
-            return; // Exit cleanly
+            return;
         } else {
             console.log('\nInvalid choice, defaulting to add.');
         }
     }
 
-    // Add single account
-    if (accounts.length >= MAX_ACCOUNTS) {
-        console.log(`\nMaximum of ${MAX_ACCOUNTS} accounts reached.`);
+    if (!freshStart && accounts.length >= MAX_ACCOUNTS) {
+        console.log(
+            `\n⚠ Maximum of ${MAX_ACCOUNTS} accounts reached; ` +
+            'only re-login of an existing account can be saved.'
+        );
+    }
+
+    const result = noBrowser
+        ? await addAccountNoBrowser(rl)
+        : await addAccount();
+
+    if (!result) {
+        // Failed/cancelled login: disk is left exactly as it was
+        // (in particular a fresh start does NOT wipe the pool).
+        console.log('\nNo changes saved.');
+        process.exitCode = 1;
         return;
     }
 
-    // Use appropriate add function based on mode
-    const newAccount = noBrowser
-        ? await addAccountNoBrowser(accounts, rl)
-        : await addAccount(accounts);
-
-    if (newAccount) {
-        accounts.push(newAccount);
-        saveAccounts(accounts);
-    } else if (accounts.length > 0) {
-        // Even if newAccount is null (duplicate update), save the updated accounts
-        saveAccounts(accounts);
+    const enableExisting = freshStart ? false : await maybeConfirmEnable(rl, result);
+    const applied = await persistLoginResult(result, { freshStart, enableExisting });
+    if (!applied.ok) {
+        process.exitCode = 1;
+        return;
     }
 
-    if (accounts.length > 0) {
-        displayAccounts(accounts);
-        console.log('\nTo add more accounts, run this command again.');
-    } else {
-        console.log('\nNo accounts to save.');
-    }
+    const after = await loadAccountsStrict();
+    displayAccounts(after.accounts);
+    console.log('\nTo add more accounts, run this command again.');
 }
 
-/**
- * List accounts
- */
 async function listAccounts() {
-    const accounts = loadAccounts();
+    const { accounts } = await loadAccountsStrict();
     displayAccounts(accounts);
-
     if (accounts.length > 0) {
         console.log(`\nConfig file: ${ACCOUNT_CONFIG_PATH}`);
     }
 }
 
-/**
- * Clear all accounts
- */
 async function clearAccounts(rl) {
-    const accounts = loadAccounts();
-
+    const { accounts } = await loadAccountsStrict();
     if (accounts.length === 0) {
         console.log('No accounts to clear.');
         return;
     }
-
     displayAccounts(accounts);
-
-    const confirm = await rl.question('\nAre you sure you want to remove all accounts? [y/N]: ');
-    if (confirm.toLowerCase() === 'y') {
-        saveAccounts([]);
+    const confirm = await ask(rl, '\nAre you sure you want to remove all accounts? [y/N]: ');
+    if (confirm.trim().toLowerCase() === 'y' || confirm.trim().toLowerCase() === 'yes') {
+        // Reload so settings survive; only the account list is cleared.
+        const fresh = await loadAccountsStrict();
+        await saveAccountsPreserving([], fresh.settings, 0);
         console.log('All accounts removed.');
     } else {
         console.log('Cancelled.');
@@ -433,32 +431,43 @@ async function clearAccounts(rl) {
 }
 
 /**
- * Verify accounts (test refresh tokens)
+ * Verify accounts (test refresh tokens). Read-only: a transient network
+ * failure is reported as such and never marks an account invalid here.
  */
 async function verifyAccounts() {
-    const accounts = loadAccounts();
-
+    const { accounts } = await loadAccountsStrict();
     if (accounts.length === 0) {
         console.log('No accounts to verify.');
         return;
     }
-
     console.log('\nVerifying accounts...\n');
-
+    let failures = 0;
     for (const account of accounts) {
+        if (!account.refreshToken) {
+            const why = account.source === 'manual' || account.apiKey
+                ? 'manual API-key account'
+                : account.source === 'database'
+                    ? 'database account'
+                    : 'no refresh token';
+            console.log(`  – ${account.email} - SKIPPED (${why})`);
+            continue;
+        }
         try {
             const tokens = await refreshAccessToken(account.refreshToken);
             const email = await getUserEmail(tokens.accessToken);
             console.log(`  ✓ ${email} - OK`);
         } catch (error) {
-            console.log(`  ✗ ${account.email} - ${error.message}`);
+            failures++;
+            const kind = classifyProbeError(error);
+            console.log(
+                `  ✗ ${account.email} - ${error.message}` +
+                (kind === 'transient' ? ' (temporary failure, account not marked invalid)' : '')
+            );
         }
     }
+    if (failures > 0) process.exitCode = 1;
 }
 
-/**
- * Main CLI
- */
 async function main() {
     const args = process.argv.slice(2);
     const command = args[0] || 'add';
@@ -470,18 +479,17 @@ async function main() {
     console.log('╚════════════════════════════════════════╝');
 
     const rl = createRL();
-
     try {
         switch (command) {
             case 'add':
-                await ensureServerStopped();
+                if (!(await ensureServerStopped())) { process.exitCode = 1; break; }
                 await interactiveAdd(rl, noBrowser);
                 break;
             case 'list':
                 await listAccounts();
                 break;
             case 'clear':
-                await ensureServerStopped();
+                if (!(await ensureServerStopped())) { process.exitCode = 1; break; }
                 await clearAccounts(rl);
                 break;
             case 'verify':
@@ -495,21 +503,37 @@ async function main() {
                 console.log('  node src/cli/accounts.js clear   Remove all accounts');
                 console.log('  node src/cli/accounts.js help    Show this help');
                 console.log('\nOptions:');
-                console.log('  --no-browser    Manual authorization code input (for headless servers)');
+                console.log('  --no-browser    Manual callback URL input (for headless servers)');
                 break;
             case 'remove':
-                await ensureServerStopped();
+                if (!(await ensureServerStopped())) { process.exitCode = 1; break; }
                 await interactiveRemove(rl);
                 break;
             default:
                 console.log(`Unknown command: ${command}`);
                 console.log('Run with "help" for usage information.');
+                process.exitCode = 1;
         }
+    } catch (err) {
+        // Includes corrupt accounts.json: abort without overwriting it.
+        console.error(`\n✗ ${err.message}`);
+        process.exitCode = 1;
     } finally {
         rl.close();
-        // Force exit to prevent hanging
-        process.exit(0);
     }
 }
 
-main().catch(console.error);
+// Only run as a script, so the module can be imported by tests/tools.
+const isMain = (() => {
+    if (!process.argv[1]) return false;
+    const self = fileURLToPath(import.meta.url);
+    const invoked = resolve(process.argv[1]);
+    if (invoked === self) return true;
+    try { return realpathSync(invoked) === realpathSync(self); } catch { return false; }
+})();
+if (isMain) {
+    main().catch((err) => {
+        console.error(err);
+        process.exitCode = 1;
+    });
+}

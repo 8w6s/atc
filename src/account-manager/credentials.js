@@ -2,6 +2,13 @@
  * Credentials Management
  *
  * Handles OAuth token handling and project discovery.
+ *
+ * Failure classification: an account is marked invalid ONLY when the refresh
+ * token itself is dead (`invalid_grant`, err.permanent === true). Transient
+ * failures — 429/5xx, `invalid_client`/missing client config, DNS/network
+ * errors — are thrown to the caller for retry/rotation without touching the
+ * account's invalid state, so fixing the config or network lets the next
+ * refresh succeed.
  */
 
 import {
@@ -15,43 +22,242 @@ import {
 import { refreshAccessToken, parseRefreshParts, formatRefreshParts } from '../auth/oauth.js';
 import { getAuthStatus } from '../auth/database.js';
 import { logger } from '../utils/logger.js';
-import { isNetworkError, throttledFetch } from '../utils/helpers.js';
+import { throttledFetch } from '../utils/helpers.js';
 import { onboardUser, getDefaultTierId } from './onboarding.js';
 import { parseTierId } from '../cloudcode/model-api.js';
 
 // Track accounts currently fetching subscription to avoid duplicate calls
 const subscriptionFetchInProgress = new Set();
 
+// In-flight OAuth refreshes, keyed by email: concurrent requests for the same
+// account share a single token-endpoint call.
+const inFlightRefreshes = new Map();
+
+const NETWORK_ERROR_CODES = new Set([
+    'ENOTFOUND',
+    'EAI_AGAIN',
+    'ECONNREFUSED',
+    'ECONNRESET',
+    'ETIMEDOUT',
+    'EPIPE',
+    'EHOSTUNREACH',
+    'ENETUNREACH',
+    'ECONNABORTED',
+]);
+
+function errorCode(error) {
+    return error?.code || error?.cause?.code || null;
+}
+
+/**
+ * Local network-error classification (helpers.isNetworkError misses DNS codes
+ * such as ENOTFOUND/EAI_AGAIN and undici UND_ERR_* codes).
+ */
+export function isNetworkLikeError(error) {
+    const code = errorCode(error);
+    if (code && (NETWORK_ERROR_CODES.has(code) || String(code).startsWith('UND_ERR_'))) {
+        return true;
+    }
+    const msg = String(error?.message || '').toLowerCase();
+    return (
+        msg.includes('fetch failed') ||
+        msg.includes('network error') ||
+        msg.includes('socket hang up') ||
+        msg.includes('enotfound') ||
+        msg.includes('eai_again') ||
+        msg.includes('econnrefused') ||
+        msg.includes('econnreset') ||
+        msg.includes('etimedout')
+    );
+}
+
+/** True only when the refresh token itself is revoked/expired. */
+export function isPermanentAuthError(error) {
+    return error?.permanent === true || errorCode(error) === 'invalid_grant';
+}
+
+function wrapAuthError(prefix, account, error) {
+    const wrapped = new Error(`${prefix}: ${account.email}: ${error?.message || String(error)}`, { cause: error });
+    wrapped.code = errorCode(error);
+    wrapped.status = error?.status ?? null;
+    wrapped.permanent = isPermanentAuthError(error);
+    return wrapped;
+}
+
+const TOKEN_CACHE_SAFETY_MS = 60 * 1000;
+const TOKEN_CACHE_MAX_TTL_MS = 60 * 60 * 1000;
+
+/**
+ * Cache TTL derived from the token's actual expires_in: lifetime minus a
+ * ~60s safety margin, capped at 1h. Falls back to the configured interval
+ * only when expires_in is absent/invalid.
+ */
+export function tokenCacheTtlMs(expiresIn) {
+    if (Number.isFinite(expiresIn) && expiresIn > 0) {
+        return Math.min(
+            TOKEN_CACHE_MAX_TTL_MS,
+            Math.max(1000, expiresIn * 1000 - TOKEN_CACHE_SAFETY_MS)
+        );
+    }
+    return TOKEN_REFRESH_INTERVAL_MS;
+}
+
+function cacheToken(tokenCache, email, token, expiresIn) {
+    const now = Date.now();
+    const ttlMs = tokenCacheTtlMs(expiresIn);
+    tokenCache.set(email, {
+        token,
+        extractedAt: now,
+        expiresAt: now + ttlMs,
+        ttlMs,
+    });
+}
+
+function cachedTokenIfValid(tokenCache, email) {
+    const cached = tokenCache.get(email);
+    if (!cached || typeof cached.token !== 'string' || cached.token.length === 0) {
+        return null;
+    }
+    const now = Date.now();
+    if (Number.isFinite(cached.expiresAt)) {
+        return now < cached.expiresAt ? cached.token : null;
+    }
+    // Legacy entries without expiresAt.
+    if (Number.isFinite(cached.extractedAt) && (now - cached.extractedAt) < TOKEN_REFRESH_INTERVAL_MS) {
+        return cached.token;
+    }
+    return null;
+}
+
+/**
+ * Persist via onSave, propagating (and logging) any failure. Save errors are
+ * never swallowed: callers must learn that state was not persisted.
+ */
+async function saveOrThrow(onSave, account, what) {
+    if (!onSave) {
+        logger.warn(`[AccountManager] ${what} for ${account.email} but no onSave callback to persist it`);
+        return;
+    }
+    try {
+        await onSave();
+    } catch (saveError) {
+        logger.error(`[AccountManager] Failed to persist ${what} for ${account.email}: ${saveError.message}`);
+        throw saveError;
+    }
+}
+
+function isKnownSubscription(subscription) {
+    return !!subscription && typeof subscription.tier === 'string' && subscription.tier !== 'unknown';
+}
+
 /**
  * Fetch subscription tier and save it (blocking)
- * Used when we have a cached project but missing subscription data
- *
- * @param {string} token - OAuth access token
- * @param {Object} account - Account object
- * @param {Function} [onSave] - Callback to save account changes
+ * Used when we have a cached project but missing subscription data.
+ * A discovered 'unknown' tier never overwrites a known tier. Save failures
+ * propagate to the caller.
  */
-async function fetchAndSaveSubscription(token, account, onSave) {
-    // Avoid duplicate fetches for the same account
+async function fetchAndSaveSubscription(token, account, onSave, options = {}) {
     if (subscriptionFetchInProgress.has(account.email)) {
         return;
     }
     subscriptionFetchInProgress.add(account.email);
 
     try {
-        // Call discoverProject just to get subscription info
-        const { subscription } = await discoverProject(token, account.projectId, account.email);
-        if (subscription && subscription.tier !== 'unknown') {
+        let subscription;
+        try {
+            ({ subscription } = await discoverProject(token, account.projectId, account.email, options));
+        } catch (e) {
+            logger.debug(`[AccountManager] Subscription fetch failed for ${account.email}: ${e.message}`);
+            return;
+        }
+        if (isKnownSubscription(subscription)) {
             account.subscription = subscription;
-            if (onSave) {
-                await onSave();
-            }
+            await saveOrThrow(onSave, account, 'subscription tier');
             logger.info(`[AccountManager] Updated subscription tier for ${account.email}: ${subscription.tier}`);
         }
-    } catch (e) {
-        logger.debug(`[AccountManager] Subscription fetch failed for ${account.email}: ${e.message}`);
     } finally {
         subscriptionFetchInProgress.delete(account.email);
     }
+}
+
+/**
+ * Perform one OAuth refresh for an account (deduped by the caller).
+ * Handles invalid marking (permanent failures only), rotated refresh tokens,
+ * and clearing a stale invalid flag after a successful refresh.
+ */
+async function refreshOAuthToken(account, tokenCache, onInvalid, onSave, options) {
+    const refreshImpl = options.refreshAccessToken || refreshAccessToken;
+    let tokens;
+    try {
+        tokens = await refreshImpl(account.refreshToken, { fetchImpl: options.fetchImpl });
+    } catch (error) {
+        if (isPermanentAuthError(error)) {
+            logger.error(`[AccountManager] Refresh token permanently invalid for ${account.email}: ${error.message}`);
+            if (onInvalid) {
+                try {
+                    await onInvalid(account.email, error.message);
+                } catch (saveError) {
+                    logger.error(`[AccountManager] Failed to persist invalid state for ${account.email}: ${saveError.message}`);
+                    saveError.code = saveError.code || errorCode(error);
+                    saveError.permanent = true;
+                    throw saveError;
+                }
+            }
+            throw wrapAuthError('AUTH_INVALID', account, error);
+        }
+
+        // Transient: 429/5xx, invalid_client / missing client config, DNS or
+        // network failure. Do NOT mark invalid and do NOT persist anything —
+        // throw so the caller can retry/rotate; a later refresh may succeed.
+        const prefix = isNetworkLikeError(error) ? 'AUTH_NETWORK_ERROR' : 'AUTH_TRANSIENT_ERROR';
+        logger.warn(`[AccountManager] Transient token refresh failure for ${account.email} (${prefix}): ${error.message}`);
+        throw wrapAuthError(prefix, account, error);
+    }
+
+    const token = tokens?.accessToken;
+    if (typeof token !== 'string' || token.length === 0) {
+        const err = new Error('Token refresh response is missing a valid access_token');
+        err.code = 'invalid_token_response';
+        err.permanent = false;
+        throw wrapAuthError('AUTH_TRANSIENT_ERROR', account, err);
+    }
+
+    let needsSave = false;
+    let saveWhat = null;
+
+    // Rotated refresh token: persist it in place of the old one, preserving
+    // the project segments of the composite token.
+    if (typeof tokens.refreshToken === 'string' && tokens.refreshToken.length > 0) {
+        const parts = parseRefreshParts(account.refreshToken);
+        if (tokens.refreshToken !== parts.refreshToken) {
+            account.refreshToken = formatRefreshParts({
+                refreshToken: tokens.refreshToken,
+                projectId: parts.projectId,
+                managedProjectId: parts.managedProjectId,
+            });
+            needsSave = true;
+            saveWhat = 'rotated refresh token';
+            logger.info(`[AccountManager] Refresh token rotated for ${account.email}`);
+        }
+    }
+
+    if (account.isInvalid) {
+        account.isInvalid = false;
+        account.invalidReason = null;
+        needsSave = true;
+        saveWhat = saveWhat ? `${saveWhat} and cleared invalid state` : 'cleared invalid state';
+    }
+
+    if (needsSave) {
+        // Save before caching: if persistence fails the error propagates and
+        // the next call retries (with the in-memory rotated token) instead of
+        // serving a cached token while the new credential is lost on restart.
+        await saveOrThrow(onSave, account, saveWhat);
+    }
+
+    cacheToken(tokenCache, account.email, token, tokens.expiresIn);
+    logger.success(`[AccountManager] Refreshed OAuth token for: ${account.email}`);
+    return token;
 }
 
 /**
@@ -59,16 +265,22 @@ async function fetchAndSaveSubscription(token, account, onSave) {
  *
  * @param {Object} account - Account object with email and credentials
  * @param {Map} tokenCache - Token cache map
- * @param {Function} onInvalid - Callback when account is invalid (email, reason)
+ * @param {Function} onInvalid - Callback when account is permanently invalid (email, reason)
  * @param {Function} onSave - Callback to save changes
+ * @param {{fetchImpl?: Function, refreshAccessToken?: Function}} [options]
  * @returns {Promise<string>} OAuth access token
- * @throws {Error} If token refresh fails
+ * @throws {Error} AUTH_INVALID (permanent), AUTH_NETWORK_ERROR /
+ *   AUTH_TRANSIENT_ERROR (retryable), or a propagated save error
  */
-export async function getTokenForAccount(account, tokenCache, onInvalid, onSave) {
+export async function getTokenForAccount(account, tokenCache, onInvalid, onSave, options = {}) {
     /*
      * Block background token refresh on ToS-suspended accounts and permanently
-     * revoked refresh tokens (invalid_grant) so the proxy never hammers Google's
-     * OAuth endpoint in a silent retry loop before operator re-authentication.
+     * revoked refresh tokens (invalid_grant) so the proxy never hammers
+     * Google's OAuth endpoint before operator re-authentication.
+     *
+     * `invalid_client` is deliberately NOT blocked: it means the client
+     * configuration was wrong, and once fixed the account must be able to
+     * refresh again (success clears the stale invalid flag).
      */
     if (account.isInvalid) {
         const reason = (account.invalidReason || '').toLowerCase();
@@ -79,59 +291,40 @@ export async function getTokenForAccount(account, tokenCache, onInvalid, onSave)
             reason.includes('terms of service') ||
             reason.includes('disabled in this account') ||
             reason.includes('invalid_grant') ||
-            reason.includes('revoked') ||
-            reason.includes('invalid_client')
+            reason.includes('revoked')
         ) {
-            throw new Error(`[ATC SAFETY SHIELD] Account ${account.email} is restricted or revoked (${account.invalidReason}). Token refresh blocked until manual re-login.`);
+            const err = new Error(`[ATC SAFETY SHIELD] Account ${account.email} is restricted or revoked (${account.invalidReason}). Token refresh blocked until manual re-login.`);
+            err.code = 'account_restricted';
+            err.permanent = true;
+            throw err;
         }
     }
 
-    // Check cache first
-    const cached = tokenCache.get(account.email);
-    if (cached && (Date.now() - cached.extractedAt) < TOKEN_REFRESH_INTERVAL_MS) {
-        return cached.token;
+    const cached = cachedTokenIfValid(tokenCache, account.email);
+    if (cached) {
+        return cached;
     }
-
-    // Get fresh token based on source
-    let token;
 
     if (account.source === 'oauth' && account.refreshToken) {
-        // OAuth account - use refresh token to get new access token
-        let shouldSaveClearedInvalid = false;
+        const inFlight = inFlightRefreshes.get(account.email);
+        if (inFlight) {
+            return inFlight;
+        }
+        const refreshPromise = refreshOAuthToken(account, tokenCache, onInvalid, onSave, options);
+        inFlightRefreshes.set(account.email, refreshPromise);
         try {
-            const tokens = await refreshAccessToken(account.refreshToken);
-            token = tokens.accessToken;
-            // Clear invalid flag on success
-            if (account.isInvalid) {
-                account.isInvalid = false;
-                account.invalidReason = null;
-                shouldSaveClearedInvalid = true;
+            return await refreshPromise;
+        } finally {
+            if (inFlightRefreshes.get(account.email) === refreshPromise) {
+                inFlightRefreshes.delete(account.email);
             }
-            logger.success(`[AccountManager] Refreshed OAuth token for: ${account.email}`);
-        } catch (error) {
-            // Check if it's a transient network error
-            if (isNetworkError(error)) {
-                logger.warn(`[AccountManager] Failed to refresh token for ${account.email} due to network error: ${error.message}`);
-                // Do NOT mark as invalid, just throw so caller knows it failed
-                throw new Error(`AUTH_NETWORK_ERROR: ${error.message}`);
-            }
+        }
+    }
 
-            logger.error(`[AccountManager] Failed to refresh token for ${account.email}:`, error.message);
-            // Mark account as invalid (credentials need re-auth)
-            if (onInvalid) onInvalid(account.email, error.message);
-            throw new Error(`AUTH_INVALID: ${account.email}: ${error.message}`);
-        }
-        if (shouldSaveClearedInvalid && onSave) {
-            try {
-                await onSave();
-            } catch (saveError) {
-                logger.warn(`[AccountManager] Refreshed token for ${account.email} but failed to persist account state: ${saveError.message}`);
-            }
-        }
-    } else if (account.source === 'manual' && account.apiKey) {
+    let token;
+    if (account.source === 'manual' && account.apiKey) {
         token = account.apiKey;
     } else if (account.source === 'database') {
-        // Extract from database
         const dbPath = account.dbPath || ANTIGRAVITY_DB_PATH;
         const authData = getAuthStatus(dbPath);
         if (!authData?.apiKey) {
@@ -142,12 +335,10 @@ export async function getTokenForAccount(account, tokenCache, onInvalid, onSave)
         throw new Error(`Invalid or incomplete credential source for ${account.email}: ${account.source}`);
     }
 
-    // Cache the token
-    tokenCache.set(account.email, {
-        token,
-        extractedAt: Date.now()
-    });
-
+    if (typeof token !== 'string' || token.length === 0) {
+        throw new Error(`Empty credential token for ${account.email}`);
+    }
+    cacheToken(tokenCache, account.email, token, null);
     return token;
 }
 
@@ -159,48 +350,39 @@ export async function getTokenForAccount(account, tokenCache, onInvalid, onSave)
  * @param {string} token - OAuth access token
  * @param {Map} projectCache - Project cache map
  * @param {Function} [onSave] - Callback to save account changes
+ * @param {{fetchImpl?: Function, onboardImpl?: Function}} [options]
  * @returns {Promise<string>} Project ID
  */
-export async function getProjectForAccount(account, token, projectCache, onSave = null) {
-    // Check cache first
+export async function getProjectForAccount(account, token, projectCache, onSave = null, options = {}) {
     const cached = projectCache.get(account.email);
     if (cached) {
         return cached;
     }
 
-    // Parse refresh token to get stored project IDs (aligned with opencode-antigravity-auth)
     const parts = account.refreshToken ? parseRefreshParts(account.refreshToken) : { refreshToken: null, projectId: undefined, managedProjectId: undefined };
 
-    // If we have a managedProjectId in the refresh token, use it
     if (parts.managedProjectId) {
         projectCache.set(account.email, parts.managedProjectId);
-        // If subscription is missing/unknown, fetch it now (blocking)
-        if (!account.subscription || account.subscription.tier === 'unknown') {
-            await fetchAndSaveSubscription(token, account, onSave);
+        if (!isKnownSubscription(account.subscription)) {
+            await fetchAndSaveSubscription(token, account, onSave, options);
         }
         return parts.managedProjectId;
     }
 
-    // Legacy: check account.projectId for backward compatibility
     if (account.projectId) {
         projectCache.set(account.email, account.projectId);
-        // If subscription is missing/unknown, fetch it now (blocking)
-        if (!account.subscription || account.subscription.tier === 'unknown') {
-            await fetchAndSaveSubscription(token, account, onSave);
+        if (!isKnownSubscription(account.subscription)) {
+            await fetchAndSaveSubscription(token, account, onSave, options);
         }
         return account.projectId;
     }
 
-    // Discover managed project, passing projectId for metadata.duetProject
-    // Reference: opencode-antigravity-auth - discoverProject handles fallback internally
-    const { project, subscription } = await discoverProject(token, parts.projectId, account.email);
+    const { project, subscription } = await discoverProject(token, parts.projectId, account.email, options);
 
-    // Store managedProjectId back in refresh token (if we got a real project)
+    let needsSave = false;
+
     if (project && project !== DEFAULT_PROJECT_ID) {
-        let needsSave = false;
-
         if (account.refreshToken) {
-            // OAuth accounts: encode in refresh token
             account.refreshToken = formatRefreshParts({
                 refreshToken: parts.refreshToken,
                 projectId: parts.projectId,
@@ -208,35 +390,19 @@ export async function getProjectForAccount(account, token, projectCache, onSave 
             });
             needsSave = true;
         } else if (account.source === 'database' || account.source === 'manual') {
-            // Database/manual accounts: store in projectId field
             account.projectId = project;
             needsSave = true;
         }
+    }
 
-        // Save subscription tier if discovered
-        if (subscription) {
-            account.subscription = subscription;
-            needsSave = true;
-        }
-
-        // Trigger save to persist the updated project and subscription
-        if (needsSave && onSave) {
-            try {
-                await onSave();
-            } catch (e) {
-                logger.warn(`[AccountManager] Failed to save updated project: ${e.message}`);
-            }
-        }
-    } else if (subscription) {
-        // Even if no project discovered, save subscription if we got it
+    // Never overwrite a known tier with 'unknown' from a partial discovery.
+    if (isKnownSubscription(subscription)) {
         account.subscription = subscription;
-        if (onSave) {
-            try {
-                await onSave();
-            } catch (e) {
-                logger.warn(`[AccountManager] Failed to save subscription: ${e.message}`);
-            }
-        }
+        needsSave = true;
+    }
+
+    if (needsSave) {
+        await saveOrThrow(onSave, account, 'discovered project/subscription');
     }
 
     if (project && project !== DEFAULT_PROJECT_ID) {
@@ -246,16 +412,26 @@ export async function getProjectForAccount(account, token, projectCache, onSave 
 }
 
 /**
- * Discover project ID via Cloud Code API
+ * Discover project ID via Cloud Code API.
+ *
+ * Every endpoint is tried: a 200 without a project, or a 400/401/403 from the
+ * daily endpoint, falls through to the prod endpoint before onboarding or
+ * giving up. Only an explicit invalid_grant stops the search early. A known
+ * subscription tier from any endpoint wins over 'unknown'.
  *
  * @param {string} token - OAuth access token
  * @param {string} [projectId] - Optional project ID from refresh token (for metadata.duetProject)
- * @returns {Promise<{project: string, subscription: {tier: string, projectId: string|null, detectedAt: string}|null}>} Project and subscription info
+ * @param {string|null} [accountKey]
+ * @param {{fetchImpl?: Function, onboardImpl?: Function}} [options]
+ * @returns {Promise<{project: string, subscription: Object|null}>}
  */
-export async function discoverProject(token, projectId = undefined, accountKey = null) {
+export async function discoverProject(token, projectId = undefined, accountKey = null, options = {}) {
+    const fetchImpl = options.fetchImpl || throttledFetch;
+    const onboardImpl = options.onboardImpl || onboardUser;
     let lastError = null;
     let gotSuccessfulResponse = false;
     let loadCodeAssistData = null;
+    let bestSubscription = null;
 
     const metadata = { ...CLIENT_METADATA };
     if (projectId) {
@@ -264,7 +440,7 @@ export async function discoverProject(token, projectId = undefined, accountKey =
 
     for (const endpoint of LOAD_CODE_ASSIST_ENDPOINTS) {
         try {
-            const response = await throttledFetch(`${endpoint}/v1internal:loadCodeAssist`, {
+            const response = await fetchImpl(`${endpoint}/v1internal:loadCodeAssist`, {
                 method: 'POST',
                 headers: {
                     ...LOAD_CODE_ASSIST_HEADERS,
@@ -275,75 +451,79 @@ export async function discoverProject(token, projectId = undefined, accountKey =
             });
 
             if (!response.ok) {
-                const errorText = await response.text();
+                const errorText = await response.text().catch(() => '');
                 lastError = `${response.status} - ${errorText}`;
-                logger.debug(`[AccountManager] loadCodeAssist failed at ${endpoint}: ${lastError}`);
+                logger.debug(`[AccountManager] loadCodeAssist failed at ${endpoint}: HTTP ${response.status}`);
+                if (errorText.includes('invalid_grant')) {
+                    break;
+                }
                 continue;
             }
 
-            const data = await response.json();
+            const data = await response.json().catch(() => null);
+            if (!data) {
+                lastError = `Empty loadCodeAssist response from ${endpoint}`;
+                continue;
+            }
             gotSuccessfulResponse = true;
-            loadCodeAssistData = data;
 
-            logger.debug(`[AccountManager] loadCodeAssist response from ${endpoint}:`, JSON.stringify(data));
-
-            // Extract subscription tier from response
             const subscription = extractSubscriptionFromResponse(data);
+            if (isKnownSubscription(subscription) || !bestSubscription) {
+                bestSubscription = subscription;
+            }
 
-            if (typeof data.cloudaicompanionProject === 'string') {
+            if (typeof data.cloudaicompanionProject === 'string' && data.cloudaicompanionProject) {
                 logger.success(`[AccountManager] Discovered project: ${data.cloudaicompanionProject}`);
-                return { project: data.cloudaicompanionProject, subscription };
+                return { project: data.cloudaicompanionProject, subscription: bestSubscription };
             }
             if (data.cloudaicompanionProject?.id) {
                 logger.success(`[AccountManager] Discovered project: ${data.cloudaicompanionProject.id}`);
-                return { project: data.cloudaicompanionProject.id, subscription };
+                return { project: data.cloudaicompanionProject.id, subscription: bestSubscription };
             }
 
-            // No project found - log tier data and try to onboard the user
-            logger.info(`[AccountManager] No project in loadCodeAssist response, attempting onboardUser...`);
-            logger.debug(`[AccountManager] Tier data for onboarding: paidTier=${JSON.stringify(data.paidTier)}, currentTier=${JSON.stringify(data.currentTier)}, allowedTiers=${JSON.stringify(data.allowedTiers?.map(t => ({ id: t?.id, isDefault: t?.isDefault })))}`);
-            break;
+            // 200 but no project here: keep the payload for onboarding, but
+            // still try the remaining endpoint(s) first.
+            if (!loadCodeAssistData || (data.allowedTiers?.length && !loadCodeAssistData.allowedTiers?.length)) {
+                loadCodeAssistData = data;
+            }
+            logger.info(`[AccountManager] No project in loadCodeAssist response from ${endpoint}, trying next endpoint...`);
         } catch (error) {
+            if (isPermanentAuthError(error)) break;
             lastError = error.message;
             logger.debug(`[AccountManager] loadCodeAssist error at ${endpoint}:`, error.message);
         }
     }
 
-    // If we got a successful response but no project, try onboarding
     if (gotSuccessfulResponse && loadCodeAssistData) {
         // Only use allowedTiers for onboarding (matching opencode-antigravity-auth and oauth.js)
         // Note: paidTier (g1-pro-tier, g1-ultra-tier) is NOT valid for onboardUser API
-        // The paidTier is used for subscription detection only, not for onboarding
         const tierId = getDefaultTierId(loadCodeAssistData.allowedTiers) || 'free-tier';
         logger.info(`[AccountManager] Onboarding user with tier: ${tierId}`);
 
-        // Pass projectId for metadata.duetProject (without fallback, matching reference)
-        // Reference: opencode-antigravity-auth passes parts.projectId (not fallback) to onboardManagedProject
-        const onboardedProject = await onboardUser(
+        const onboardedProject = await onboardImpl(
             token,
             tierId,
-            projectId  // Original projectId without fallback
+            projectId,
+            undefined,
+            undefined,
+            { fetchImpl: options.fetchImpl }
         );
         if (onboardedProject) {
             logger.success(`[AccountManager] Successfully onboarded, project: ${onboardedProject}`);
-            const subscription = extractSubscriptionFromResponse(loadCodeAssistData);
-            return { project: onboardedProject, subscription };
+            return { project: onboardedProject, subscription: bestSubscription };
         }
 
         logger.warn(`[AccountManager] Onboarding failed - account may not work correctly`);
     }
 
-    // Only warn if all endpoints failed with errors (not just missing project)
     if (!gotSuccessfulResponse) {
         logger.warn(`[AccountManager] loadCodeAssist failed for all endpoints: ${lastError}`);
     }
 
-    // Fallback: use projectId if available, otherwise use default
-    // Reference: opencode-antigravity-auth/src/plugin/project.ts
     if (projectId) {
-        return { project: projectId, subscription: null };
+        return { project: projectId, subscription: bestSubscription };
     }
-    return { project: DEFAULT_PROJECT_ID, subscription: null };
+    return { project: DEFAULT_PROJECT_ID, subscription: bestSubscription };
 }
 
 /**
@@ -365,7 +545,6 @@ function extractSubscriptionFromResponse(data) {
         tier = parseTierId(data.currentTier.id);
     }
 
-    // Get project ID
     if (typeof data.cloudaicompanionProject === 'string') {
         cloudProject = data.cloudaicompanionProject;
     } else if (data.cloudaicompanionProject?.id) {

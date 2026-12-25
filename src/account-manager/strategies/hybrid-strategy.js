@@ -15,7 +15,8 @@
  * - Quota not critically low (< 5%)
  */
 
-import { BaseStrategy } from './base-strategy.js';
+import { BaseStrategy, clampIndex } from './base-strategy.js';
+import { normalizeEmail } from '../rate-limits.js';
 import { HealthTracker, TokenBucketTracker, QuotaTracker } from './trackers/index.js';
 import { logger } from '../../utils/logger.js';
 import { config } from '../../config.js';
@@ -33,6 +34,12 @@ export class HybridStrategy extends BaseStrategy {
     #tokenBucketTracker;
     #quotaTracker;
     #weights;
+    // Tokens actually consumed by selections and not yet settled by a
+    // success/rate-limit/failure notification, per normalized email.
+    // Refunds are capped by this count, so repeated failure notifications
+    // (or failures for lastResort selections, which never consume) cannot
+    // mint tokens.
+    #outstandingTokens = new Map();
 
     /**
      * Create a new HybridStrategy
@@ -47,7 +54,13 @@ export class HybridStrategy extends BaseStrategy {
         this.#healthTracker = new HealthTracker(config.healthScore || {});
         this.#tokenBucketTracker = new TokenBucketTracker(config.tokenBucket || {});
         this.#quotaTracker = new QuotaTracker(config.quota || {});
-        this.#weights = { ...DEFAULT_WEIGHTS, ...config.weights };
+        this.#weights = { ...DEFAULT_WEIGHTS };
+        for (const key of Object.keys(DEFAULT_WEIGHTS)) {
+            const value = config.weights?.[key];
+            if (typeof value === 'number' && Number.isFinite(value)) {
+                this.#weights[key] = value;
+            }
+        }
     }
 
     /**
@@ -59,10 +72,10 @@ export class HybridStrategy extends BaseStrategy {
      * @returns {SelectionResult} The selected account and index
      */
     selectAccount(accounts, modelId, options = {}) {
-        const { onSave } = options;
+        const { onSave, currentIndex = 0 } = options;
 
-        if (accounts.length === 0) {
-            return { account: null, index: 0, waitMs: 0 };
+        if (!accounts || accounts.length === 0) {
+            return { account: null, index: clampIndex(currentIndex, 0), waitMs: 0 };
         }
 
         // Get candidates that pass all filters
@@ -72,7 +85,7 @@ export class HybridStrategy extends BaseStrategy {
             // Diagnose why no candidates are available and compute wait time
             const { reason, waitMs } = this.#diagnoseNoCandidates(accounts, modelId);
             logger.warn(`[HybridStrategy] No candidates available: ${reason}`);
-            return { account: null, index: 0, waitMs };
+            return { account: null, index: clampIndex(currentIndex, accounts.length), waitMs };
         }
 
         // Score and sort candidates
@@ -82,15 +95,19 @@ export class HybridStrategy extends BaseStrategy {
             score: this.#calculateScore(account, modelId)
         }));
 
-        scored.sort((a, b) => b.score - a.score);
+        scored.sort((a, b) => (b.score - a.score) || (a.index - b.index));
 
         // Select the best candidate
         const best = scored[0];
         best.account.lastUsed = Date.now();
 
-        // Consume a token from the bucket (unless in lastResort mode where we bypassed token check)
-        if (fallbackLevel !== 'lastResort') {
-            this.#tokenBucketTracker.consume(best.account.email);
+        // Consume a token from the bucket (unless in lastResort mode where
+        // we bypassed the token check — those selections must not be
+        // refundable later). Only a consume that actually happened counts
+        // as outstanding.
+        if (fallbackLevel !== 'lastResort' && this.#tokenBucketTracker.consume(best.account.email)) {
+            const key = normalizeEmail(best.account.email);
+            this.#outstandingTokens.set(key, (this.#outstandingTokens.get(key) || 0) + 1);
         }
 
         if (onSave) onSave();
@@ -120,7 +137,16 @@ export class HybridStrategy extends BaseStrategy {
     onSuccess(account, modelId) {
         if (account && account.email) {
             this.#healthTracker.recordSuccess(account.email);
+            this.#settleOutstanding(account.email);
         }
+    }
+
+    /** Mark one consumed token as settled without refunding it. */
+    #settleOutstanding(email) {
+        const key = normalizeEmail(email);
+        const outstanding = this.#outstandingTokens.get(key) || 0;
+        if (outstanding > 0) this.#outstandingTokens.set(key, outstanding - 1);
+        return outstanding > 0;
     }
 
     /**
@@ -129,6 +155,9 @@ export class HybridStrategy extends BaseStrategy {
     onRateLimit(account, modelId) {
         if (account && account.email) {
             this.#healthTracker.recordRateLimit(account.email);
+            // The request reached upstream and was rejected there; the
+            // token stays spent (no refund), just settled.
+            this.#settleOutstanding(account.email);
         }
     }
 
@@ -138,9 +167,32 @@ export class HybridStrategy extends BaseStrategy {
     onFailure(account, modelId) {
         if (account && account.email) {
             this.#healthTracker.recordFailure(account.email);
-            // Refund the token since the request didn't complete
-            this.#tokenBucketTracker.refund(account.email);
+            // Refund at most the tokens this strategy actually consumed
+            // for unsettled selections of this account — never more, and
+            // never for lastResort selections (which consumed nothing).
+            if (this.#settleOutstanding(account.email)) {
+                this.#tokenBucketTracker.refund(account.email);
+            }
         }
+    }
+
+
+    /**
+     * Effective quota-critical threshold: per-model > per-account > global.
+     * The first finite number wins — including 0, which disables the
+     * critical check (it must not fall through to the tracker default).
+     * Returns undefined when nothing is configured (tracker default).
+     */
+    #effectiveQuotaThreshold(account, modelId) {
+        const candidates = [
+            modelId ? account.modelQuotaThresholds?.[modelId] : undefined,
+            account.quotaThreshold,
+            config?.globalQuotaThreshold
+        ];
+        for (const value of candidates) {
+            if (typeof value === 'number' && Number.isFinite(value)) return value;
+        }
+        return undefined;
     }
 
     /**
@@ -170,9 +222,7 @@ export class HybridStrategy extends BaseStrategy {
 
                 // Quota availability check (exclude critically low quota)
                 // Threshold priority: per-model > per-account > global > default
-                const effectiveThreshold = account.modelQuotaThresholds?.[modelId]
-                    ?? account.quotaThreshold
-                    ?? (config.globalQuotaThreshold || undefined);
+                const effectiveThreshold = this.#effectiveQuotaThreshold(account, modelId);
                 if (this.#quotaTracker.isQuotaCritical(account, modelId, effectiveThreshold)) {
                     logger.debug(`[HybridStrategy] Excluding ${account.email}: quota critically low for ${modelId} (threshold: ${effectiveThreshold ?? 'default'})`);
                     return false;
@@ -247,7 +297,7 @@ export class HybridStrategy extends BaseStrategy {
         // Token component (0-100 scaled by weight)
         const tokens = this.#tokenBucketTracker.getTokens(email);
         const maxTokens = this.#tokenBucketTracker.getMaxTokens();
-        const tokenRatio = tokens / maxTokens;
+        const tokenRatio = maxTokens > 0 ? Math.min(1, Math.max(0, tokens / maxTokens)) : 0;
         const tokenComponent = (tokenRatio * 100) * this.#weights.tokens;
 
         // Quota component (0-100 scaled by weight)
@@ -257,11 +307,12 @@ export class HybridStrategy extends BaseStrategy {
         // LRU component (older = higher score)
         // Use time since last use in seconds, capped at 1 hour (matches opencode-antigravity-auth)
         const lastUsed = account.lastUsed || 0;
-        const timeSinceLastUse = Math.min(Date.now() - lastUsed, 3600000); // Cap at 1 hour
+        const timeSinceLastUse = Math.max(0, Math.min(Date.now() - lastUsed, 3600000)); // Cap at 1 hour
         const lruSeconds = timeSinceLastUse / 1000;
         const lruComponent = lruSeconds * this.#weights.lru; // 0-3600 * 0.1 = 0-360 max
 
-        return healthComponent + tokenComponent + quotaComponent + lruComponent;
+        const score = healthComponent + tokenComponent + quotaComponent + lruComponent;
+        return Number.isFinite(score) ? score : 0;
     }
 
     /**
@@ -316,9 +367,7 @@ export class HybridStrategy extends BaseStrategy {
                 accountsWithoutTokens.push(account.email);
                 continue;
             }
-            const diagThreshold = account.modelQuotaThresholds?.[modelId]
-                ?? account.quotaThreshold
-                ?? (config.globalQuotaThreshold || undefined);
+            const diagThreshold = this.#effectiveQuotaThreshold(account, modelId);
             if (this.#quotaTracker.isQuotaCritical(account, modelId, diagThreshold)) {
                 criticalQuotaCount++;
                 continue;
@@ -327,7 +376,10 @@ export class HybridStrategy extends BaseStrategy {
 
         // If all accounts are blocked by token bucket, calculate wait time
         if (noTokensCount > 0 && unusableCount === 0 && unhealthyCount === 0) {
-            const waitMs = this.#tokenBucketTracker.getMinTimeUntilToken(accountsWithoutTokens);
+            const rawWaitMs = this.#tokenBucketTracker.getMinTimeUntilToken(accountsWithoutTokens);
+            // Infinity means the bucket never refills (tokensPerMinute=0):
+            // waiting is pointless, so report 0 rather than a bogus sleep.
+            const waitMs = Number.isFinite(rawWaitMs) ? rawWaitMs : 0;
             const reason = `all ${noTokensCount} account(s) exhausted token bucket, waiting for refill`;
             return { reason, waitMs };
         }

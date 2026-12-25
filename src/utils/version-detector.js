@@ -1,7 +1,7 @@
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { platform, homedir } from 'os';
 import { join } from 'path';
-import { existsSync, readFileSync, openSync, readSync, closeSync } from 'fs';
+import { existsSync, readFileSync, openSync, readSync, closeSync, fstatSync, statSync } from 'fs';
 import { config } from '../config.js';
 
 const FALLBACK_USER_AGENT_VERSION = process.env.FALLBACK_ANTIGRAVITY_VERSION || '2.28.2';
@@ -22,17 +22,31 @@ let cachedClientVersion = null;
 let cachedInstallMeta = undefined;
 let loggedVersionInfo = false;
 
-function isVersionHigher(v1, v2) {
-    const parts1 = String(v1).split('.').map(Number);
-    const parts2 = String(v2).split('.').map(Number);
+function parseVersionParts(v) {
+    return String(v ?? '').split('.').map((part) => {
+        const n = parseInt(part, 10);
+        return Number.isFinite(n) && n > 0 ? n : 0;
+    });
+}
 
+export function compareVersions(v1, v2) {
+    const parts1 = parseVersionParts(v1);
+    const parts2 = parseVersionParts(v2);
     for (let i = 0; i < Math.max(parts1.length, parts2.length); i++) {
         const p1 = parts1[i] || 0;
         const p2 = parts2[i] || 0;
-        if (p1 > p2) return true;
-        if (p1 < p2) return false;
+        if (p1 > p2) return 1;
+        if (p1 < p2) return -1;
     }
-    return false;
+    return 0;
+}
+
+export function isVersionHigher(v1, v2) {
+    return compareVersions(v1, v2) > 0;
+}
+
+export function isVersionAtLeast(v1, v2) {
+    return compareVersions(v1, v2) >= 0;
 }
 
 function getResourceDirs() {
@@ -76,6 +90,7 @@ function readJsonFromAsar(asarPath, entryName) {
 
         const headerSize = pre.readUInt32LE(4);
         const jsonLength = pre.readUInt32LE(12);
+        if (headerSize <= 0 || headerSize > 64 * 1024 * 1024) return null;
         if (jsonLength <= 0 || jsonLength > 32 * 1024 * 1024) return null;
 
         const headerBuf = Buffer.alloc(jsonLength);
@@ -84,10 +99,18 @@ function readJsonFromAsar(asarPath, entryName) {
         const tree = JSON.parse(headerBuf.toString('utf8'));
         const entry = tree?.files?.[entryName];
         if (!entry || typeof entry.size !== 'number' || entry.offset === undefined) return null;
+        // Cap entry size/offset against a corrupt or crafted asar header:
+        // package.json is kilobytes, never tens of megabytes.
+        const entrySize = entry.size;
+        const entryOffset = Number(entry.offset);
+        if (!Number.isInteger(entrySize) || entrySize < 0 || entrySize > 16 * 1024 * 1024) return null;
+        if (!Number.isInteger(entryOffset) || entryOffset < 0) return null;
 
-        const fileOffset = 8 + headerSize + Number(entry.offset);
-        const fileBuf = Buffer.alloc(entry.size);
-        if (readSync(fd, fileBuf, 0, entry.size, fileOffset) < entry.size) return null;
+        const fileOffset = 8 + headerSize + entryOffset;
+        const archiveSize = fstatSync(fd).size;
+        if (fileOffset > archiveSize || entrySize > archiveSize - fileOffset) return null;
+        const fileBuf = Buffer.alloc(entrySize);
+        if (readSync(fd, fileBuf, 0, entrySize, fileOffset) < entrySize) return null;
 
         return JSON.parse(fileBuf.toString('utf8'));
     } catch {
@@ -157,7 +180,7 @@ function getLocalInstallMeta() {
 
         const productPath = join(resDir, 'app', 'product.json');
         try {
-            if (existsSync(productPath)) {
+            if (existsSync(productPath) && statSync(productPath).size <= 5 * 1024 * 1024) {
                 const product = JSON.parse(readFileSync(productPath, 'utf8'));
                 if (product && (product.version || product.ideVersion)) {
                     const cl = extractChangelistFromBinary(join(resDir, 'bin', binName));
@@ -210,10 +233,10 @@ export function getClientVersion() {
 }
 
 export function resolveUserAgentVersion({ productVersion, localVersion } = {}) {
-    if (productVersion && isVersionHigher(productVersion, MIN_DETECTED_USER_AGENT_VERSION)) {
+    if (productVersion && isVersionAtLeast(productVersion, MIN_DETECTED_USER_AGENT_VERSION)) {
         return { version: productVersion, source: 'product.json' };
     }
-    if (localVersion && isVersionHigher(localVersion, MIN_DETECTED_USER_AGENT_VERSION)) {
+    if (localVersion && isVersionAtLeast(localVersion, MIN_DETECTED_USER_AGENT_VERSION)) {
         return { version: localVersion, source: 'local' };
     }
     return { version: FALLBACK_USER_AGENT_VERSION, source: 'fallback' };
@@ -284,6 +307,7 @@ export function resetVersionCache() {
     cachedUserAgent = null;
     cachedClientVersion = null;
     cachedInstallMeta = undefined;
+    loggedVersionInfo = false;
 }
 
 function getVersionMacos() {
@@ -291,7 +315,11 @@ function getVersionMacos() {
     if (!existsSync(plistPath)) return null;
 
     try {
-        const version = execSync(`plutil -extract CFBundleShortVersionString raw "${plistPath}"`, { encoding: 'utf8' }).trim();
+        const version = execFileSync('plutil', ['-extract', 'CFBundleShortVersionString', 'raw', plistPath], {
+            encoding: 'utf8',
+            timeout: 5000,
+            windowsHide: true
+        }).trim();
         if (/^\d+\.\d+\.\d+/.test(version)) {
             return version;
         }
@@ -313,8 +341,17 @@ function getVersionWindows() {
 
         for (const exePath of possiblePaths) {
             if (existsSync(exePath)) {
-                const cmd = `powershell -NoProfile -Command "(Get-Item '${exePath}').VersionInfo.FileVersion"`;
-                const version = execSync(cmd, { encoding: 'utf8' }).trim();
+                // Pass the path via env + -LiteralPath so quotes/apostrophes
+                // in the username cannot break (or inject into) the command.
+                const version = execFileSync('powershell', [
+                    '-NoProfile', '-NonInteractive', '-Command',
+                    '(Get-Item -LiteralPath $env:ATC_ANTIGRAVITY_EXE).VersionInfo.FileVersion'
+                ], {
+                    encoding: 'utf8',
+                    timeout: 5000,
+                    windowsHide: true,
+                    env: { ...process.env, ATC_ANTIGRAVITY_EXE: exePath }
+                }).trim();
                 const match = version.match(/^(\d+\.\d+\.\d+)/);
                 if (match) return match[1];
             }

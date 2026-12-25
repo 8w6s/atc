@@ -11,6 +11,7 @@
  */
 
 const registry = new Map();
+const MAX_REGISTRY_MODELS = 1000;
 
 /**
  * Map a Cloud Code apiProvider value to a model family.
@@ -33,13 +34,23 @@ function familyFromProvider(apiProvider) {
  */
 function collectAgentModelIds(data) {
     const ids = new Set();
-    for (const sort of data?.agentModelSorts || []) {
-        for (const group of sort?.groups || []) {
-            for (const id of group?.modelIds || []) ids.add(id);
+    const sorts = Array.isArray(data?.agentModelSorts) ? data.agentModelSorts : [];
+    for (const sort of sorts) {
+        const groups = Array.isArray(sort?.groups) ? sort.groups : [];
+        for (const group of groups) {
+            const modelIds = Array.isArray(group?.modelIds) ? group.modelIds : [];
+            for (const id of modelIds) {
+                if (typeof id === 'string') ids.add(id);
+            }
         }
     }
-    for (const list of Object.values(data?.tieredModelIds || {})) {
-        if (Array.isArray(list)) list.forEach(id => ids.add(id));
+    const tiered = data?.tieredModelIds && typeof data.tieredModelIds === 'object'
+        ? data.tieredModelIds
+        : {};
+    for (const list of Object.values(tiered)) {
+        if (Array.isArray(list)) {
+            list.forEach(id => { if (typeof id === 'string') ids.add(id); });
+        }
     }
     return ids;
 }
@@ -63,19 +74,41 @@ function hasFamilyInName(modelId) {
  * @param {Object} data - fetchAvailableModels response
  */
 export function recordModels(data) {
-    if (!data || !data.models) return;
+    if (!data || !data.models || typeof data.models !== 'object' || Array.isArray(data.models)) return;
     const agentIds = collectAgentModelIds(data);
 
     for (const [modelId, modelData] of Object.entries(data.models)) {
         const family = familyFromProvider(modelData?.apiProvider);
         if (!hasFamilyInName(modelId) && !(family && agentIds.has(modelId))) continue;
 
+        // Merge with what is already known instead of overwriting blindly:
+        // responses differ per account/tier and may omit fields, and a
+        // later sparse response must not erase a family/thinking flag an
+        // earlier response established (that flipped codename models back
+        // to family 'unknown'). Explicit values still win.
+        const previous = registry.get(modelId);
+        const maxOutputTokens = typeof modelData?.maxOutputTokens === 'number' &&
+            Number.isFinite(modelData.maxOutputTokens) && modelData.maxOutputTokens > 0
+            ? modelData.maxOutputTokens
+            : (previous?.maxOutputTokens ?? null);
+
+        registry.delete(modelId);
         registry.set(modelId, {
-            family,
-            supportsThinking: modelData?.supportsThinking === true,
-            maxOutputTokens: modelData?.maxOutputTokens ?? null,
-            displayName: modelData?.displayName || null
+            family: family || previous?.family || null,
+            supportsThinking: typeof modelData?.supportsThinking === 'boolean'
+                ? modelData.supportsThinking
+                : (previous?.supportsThinking ?? false),
+            maxOutputTokens,
+            displayName: (typeof modelData?.displayName === 'string' && modelData.displayName)
+                ? modelData.displayName
+                : (previous?.displayName ?? null)
         });
+    }
+
+    while (registry.size > MAX_REGISTRY_MODELS) {
+        const oldestId = registry.keys().next().value;
+        if (oldestId === undefined) break;
+        registry.delete(oldestId);
     }
 }
 
@@ -85,7 +118,9 @@ export function recordModels(data) {
  * @returns {{family: 'claude'|'gemini'|null, supportsThinking: boolean, maxOutputTokens: number|null, displayName: string|null} | undefined}
  */
 export function getRegisteredModel(modelId) {
-    return registry.get(modelId);
+    const entry = registry.get(modelId);
+    // Return a copy so callers cannot mutate registry state.
+    return entry ? { ...entry } : undefined;
 }
 
 /**

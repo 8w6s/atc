@@ -19,6 +19,7 @@ const __dirname = path.dirname(__filename);
 import { forceRefresh } from './auth/token-extractor.js';
 import { REQUEST_BODY_LIMIT } from './constants.js';
 import { AccountManager } from './account-manager/index.js';
+import { isValidStrategy, STRATEGY_NAMES } from './account-manager/strategies/index.js';
 import { clearThinkingSignatureCache } from './format/signature-cache.js';
 import { logger } from './utils/logger.js';
 import usageStats from './modules/usage-stats.js';
@@ -27,14 +28,368 @@ import usageStats from './modules/usage-stats.js';
 const args = process.argv.slice(2);
 const FALLBACK_ENABLED = args.includes('--fallback') || process.env.FALLBACK === 'true';
 
-// Parse --strategy flag (format: --strategy=sticky or --strategy sticky)
-let STRATEGY_OVERRIDE = null;
-for (let i = 0; i < args.length; i++) {
-    if (args[i].startsWith('--strategy=')) {
-        STRATEGY_OVERRIDE = args[i].split('=')[1];
-    } else if (args[i] === '--strategy' && args[i + 1]) {
-        STRATEGY_OVERRIDE = args[i + 1];
+/**
+ * Parse and validate the --strategy flag (format: --strategy=sticky or
+ * --strategy sticky). This is the single source of truth for the override:
+ * index.js imports STRATEGY_OVERRIDE from here instead of re-parsing argv,
+ * so the value the banner reports is the value actually handed to
+ * AccountManager.initialize(). Invalid values are rejected (null) rather
+ * than silently passed through to the strategy factory.
+ */
+export function parseStrategyOverride(argv, customModes = [], onInvalid = null) {
+    let raw = null;
+    const list = Array.isArray(argv) ? argv : [];
+    for (let i = 0; i < list.length; i++) {
+        if (typeof list[i] !== 'string') continue;
+        if (list[i].startsWith('--strategy=')) {
+            raw = list[i].split('=').slice(1).join('=');
+        } else if (list[i] === '--strategy' && list[i + 1]) {
+            raw = list[i + 1];
+        }
     }
+    if (!raw) return null;
+    const value = raw.trim();
+    if (!value) return null;
+    if (!isValidStrategy(value, Array.isArray(customModes) ? customModes : [])) {
+        if (typeof onInvalid === 'function') onInvalid(value);
+        return null;
+    }
+    return value;
+}
+
+export const STRATEGY_OVERRIDE = parseStrategyOverride(args, config.customModes || [], (bad) => {
+    logger.warn(`[Server] Invalid strategy "${bad}". Valid options: ${STRATEGY_NAMES.join(', ')} (or custom:<id>). Using default.`);
+});
+
+/** Normalise any thrown value (Error, string, null, plain object) to a message. */
+export function errorMessageOf(error) {
+    if (error === null || error === undefined) return 'Unknown error';
+    if (typeof error === 'string') return error || 'Unknown error';
+    if (typeof error?.message === 'string' && error.message) return error.message;
+    try {
+        const text = String(error);
+        return text && text !== '[object Object]' ? text : 'Unknown error';
+    } catch {
+        return 'Unknown error';
+    }
+}
+
+export function isLoopbackHostname(hostname) {
+    if (!hostname || typeof hostname !== 'string') return false;
+    let host = hostname.trim().toLowerCase();
+    if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+    if (host === 'localhost' || host.endsWith('.localhost')) return true;
+    if (host === '::1') return true;
+    if (host.startsWith('::ffff:')) host = host.slice('::ffff:'.length);
+    const parts = host.split('.');
+    if (parts.length === 4 && parts.every(p => /^\d{1,3}$/.test(p) && Number(p) <= 255)) {
+        return Number(parts[0]) === 127;
+    }
+    return false;
+}
+
+/** Hostname from a Host header value ("127.0.0.1:43128", "[::1]:43128"). */
+export function hostnameFromHostHeader(hostHeader) {
+    if (!hostHeader || typeof hostHeader !== 'string') return null;
+    const value = hostHeader.trim();
+    if (!value) return null;
+    if (value.startsWith('[')) {
+        const end = value.indexOf(']');
+        return end > 0 ? value.slice(1, end) : null;
+    }
+    return value.split(':')[0] || null;
+}
+
+function hostnameFromUrlHeader(value) {
+    try {
+        return new URL(value).hostname || null;
+    } catch {
+        return null;
+    }
+}
+
+export function isLoopbackBindHost(host) {
+    if (host === null || host === undefined || host === '') return true;
+    return isLoopbackHostname(String(host));
+}
+
+export function getEffectiveBindHost(cfg = config, env = process.env) {
+    return env?.ATC_HOST || cfg?.bindHost || '127.0.0.1';
+}
+
+/**
+ * Whether /v1 must reject requests because no apiKey is configured.
+ * Binding beyond loopback always requires a key (LAN must not get free
+ * quota); ATC_ALLOW_NO_API_KEY only opts out of the production check on
+ * loopback binds, it does not re-open a non-loopback bind.
+ */
+export function apiKeyRequired({ bindHost, apiKey, nodeEnv, allowNoApiKey } = {}) {
+    if (apiKey) return false;
+    if (!isLoopbackBindHost(bindHost)) return true;
+    return nodeEnv === 'production' && allowNoApiKey !== 'true';
+}
+
+/**
+ * Session binding -> pinnedAccount for the message handlers.
+ * accountIndex is 1-based (as written by the CLI session commands and
+ * resolved by the handlers). A pin needs a usable email or a valid
+ * 1-based index; with neither, routing falls back to the strategy.
+ */
+export function pinnedAccountFromBinding(binding) {
+    if (!binding || typeof binding !== 'object') return null;
+    const email = typeof binding.accountEmail === 'string' && binding.accountEmail.trim()
+        ? binding.accountEmail.trim()
+        : null;
+    const index = Number.isInteger(binding.accountIndex) && binding.accountIndex >= 1
+        ? binding.accountIndex
+        : null;
+    if (!email && index === null) return null;
+    return { email, index };
+}
+
+/**
+ * Basic shape validation for POST /v1/messages. Runs before any network
+ * work (including model validation) so malformed input is a cheap 400,
+ * never a 500 or an upstream call. Returns an error message or null.
+ */
+export function validateMessagesRequest(body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return 'Request body must be a JSON object';
+    }
+    if (typeof body.model !== 'string' || !body.model.trim()) {
+        return 'model is required and must be a non-empty string';
+    }
+    if (!Array.isArray(body.messages) || body.messages.length === 0) {
+        return 'messages is required and must be a non-empty array';
+    }
+    for (let i = 0; i < body.messages.length; i++) {
+        const msg = body.messages[i];
+        if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+            return `messages[${i}] must be an object`;
+        }
+        if (typeof msg.role !== 'string' || !msg.role.trim()) {
+            return `messages[${i}].role is required and must be a non-empty string`;
+        }
+        if (typeof msg.content === 'string') continue;
+        if (!Array.isArray(msg.content) || msg.content.length === 0) {
+            return `messages[${i}].content must be a string or a non-empty array of content blocks`;
+        }
+        for (let j = 0; j < msg.content.length; j++) {
+            const block = msg.content[j];
+            if (!block || typeof block !== 'object' || Array.isArray(block)) {
+                return `messages[${i}].content[${j}] must be an object`;
+            }
+            if (typeof block.type !== 'string' || !block.type.trim()) {
+                return `messages[${i}].content[${j}].type is required and must be a non-empty string`;
+            }
+        }
+    }
+    if (body.max_tokens !== undefined && (!Number.isInteger(body.max_tokens) || body.max_tokens <= 0)) {
+        return 'max_tokens must be a positive integer';
+    }
+    if (body.stream !== undefined && typeof body.stream !== 'boolean') {
+        return 'stream must be a boolean';
+    }
+    return null;
+}
+
+/**
+ * Classify an error for the Anthropic-shaped error response.
+ * Priority: anchored internal prefixes (QUOTA_EXHAUSTED: etc.), then a
+ * real numeric status (error.status/statusCode), then anchored numeric
+ * prefixes ("401 AUTH_INVALID ..."), then word-boundary markers.
+ * Bare substrings like '400' are never matched: "4000 tokens" is not a 400.
+ */
+export function parseError(error) {
+    const message = errorMessageOf(error);
+
+    const quotaMessage = () => {
+        const resetMatch = message.match(/quota will reset after ([\dh\dm\ds]+)/i);
+        const modelMatch = message.match(/Rate limited on ([^.]+)\./)
+            || message.match(/"model":\s*"([^"]+)"/)
+            || message.match(/on ([a-zA-Z0-9._-]+)\./);
+        const model = modelMatch ? modelMatch[1] : 'the model';
+        return resetMatch
+            ? `RESOURCE_EXHAUSTED: You have exhausted your capacity on ${model}. Quota will reset after ${resetMatch[1]}.`
+            : `RESOURCE_EXHAUSTED: You have exhausted your capacity on ${model}. Please wait for your quota to reset.`;
+    };
+    const upstreamMessage = () => {
+        const msgMatch = message.match(/"message":\s*"([^"]+)"/);
+        return msgMatch ? msgMatch[1] : message;
+    };
+    const byStatus = (statusCode) => {
+        switch (statusCode) {
+            case 400: return { errorType: 'invalid_request_error', statusCode, errorMessage: upstreamMessage() };
+            case 401: return { errorType: 'authentication_error', statusCode, errorMessage: 'Authentication failed. Make sure Antigravity is running with a valid token.' };
+            case 403: return { errorType: 'permission_error', statusCode, errorMessage: upstreamMessage() };
+            case 404: return { errorType: 'not_found_error', statusCode, errorMessage: upstreamMessage() };
+            case 429: return { errorType: 'rate_limit_error', statusCode, errorMessage: quotaMessage() };
+            case 529: return { errorType: 'overloaded_error', statusCode, errorMessage: upstreamMessage() };
+            default: return { errorType: 'api_error', statusCode, errorMessage: upstreamMessage() };
+        }
+    };
+
+    if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') {
+        return { errorType: 'api_error', statusCode: 499, errorMessage: 'Request aborted by client' };
+    }
+    if (/^(QUOTA_EXHAUSTED|RESOURCE_EXHAUSTED|RATE_LIMITED):/.test(message) || /^Rate limited\b/.test(message)) {
+        return { errorType: 'rate_limit_error', statusCode: 429, errorMessage: quotaMessage() };
+    }
+    if (/^CAPACITY_EXHAUSTED:/.test(message)) {
+        return { errorType: 'api_error', statusCode: 503, errorMessage: 'Upstream capacity exhausted. Please retry shortly.' };
+    }
+    if (/^AUTH_INVALID_PERMANENT:/.test(message)) {
+        return { errorType: 'authentication_error', statusCode: 401, errorMessage: message.replace(/^AUTH_INVALID_PERMANENT:\s*/, ''), isPermanentAuth: true };
+    }
+    if (/^(ACCOUNT_BANNED|VALIDATION_REQUIRED):/.test(message)) {
+        return { errorType: 'permission_error', statusCode: 403, errorMessage: message.replace(/^(ACCOUNT_BANNED|VALIDATION_REQUIRED):\s*/, ''), isPermanentAuth: true };
+    }
+    if (/^invalid_request_error:/.test(message)) {
+        return { errorType: 'invalid_request_error', statusCode: 400, errorMessage: upstreamMessage().replace(/^invalid_request_error:\s*/, '') };
+    }
+    if (/^All accounts are invalid\b/.test(message)) {
+        return { errorType: 'api_error', statusCode: 503, errorMessage: message, isPermanentAuth: true };
+    }
+    if (/^No accounts available\b/.test(message) || error?.code === 'PINNED_ACCOUNT_UNAVAILABLE') {
+        return { errorType: 'api_error', statusCode: 503, errorMessage: message };
+    }
+    if (message.includes('All endpoints failed')) {
+        return { errorType: 'api_error', statusCode: 503, errorMessage: 'Unable to connect to Claude API. Check that Antigravity is running.' };
+    }
+
+    const rawStatus = [error?.status, error?.statusCode, error?.response?.status]
+        .find(s => Number.isInteger(s) && s >= 400 && s <= 599);
+    if (rawStatus) return byStatus(rawStatus);
+
+    const prefixStatus = message.match(/^(400|401|403|404|429|500|502|503|529)\b/);
+    if (prefixStatus) return byStatus(Number(prefixStatus[1]));
+
+    if (/\bUNAUTHENTICATED\b/.test(message)) return byStatus(401);
+    if (/\bRESOURCE_EXHAUSTED\b/.test(message)) return byStatus(429);
+    if (/\bINVALID_ARGUMENT\b/.test(message)) return byStatus(400);
+    if (/\bPERMISSION_DENIED\b/.test(message)) return byStatus(403);
+
+    return { errorType: 'api_error', statusCode: 500, errorMessage: message };
+}
+
+/**
+ * When the pool cannot serve a request for a structural reason (nothing
+ * configured / everything disabled / everything invalid), say so instead
+ * of blaming rate limits or the hourly cap. Returns null when at least
+ * one enabled, valid account exists, i.e. the original error stands.
+ */
+export function diagnoseNoAccounts(accounts) {
+    if (!Array.isArray(accounts) || accounts.length === 0) {
+        return { reason: 'none-configured', message: 'No accounts are configured. Run "atc" to add an account.' };
+    }
+    const enabled = accounts.filter(a => a && a.enabled !== false);
+    if (enabled.length === 0) {
+        return { reason: 'all-disabled', message: `All ${accounts.length} account(s) are disabled. Enable an account in "atc" before sending requests.` };
+    }
+    if (enabled.every(a => a.isInvalid)) {
+        return { reason: 'all-invalid', message: 'All enabled accounts are invalid. Run "atc" to inspect and re-authenticate accounts.' };
+    }
+    return null;
+}
+
+/**
+ * Coalesce an expensive collection (account limits) across concurrent
+ * callers without silently dropping a refresh request:
+ * - no run in flight: start one;
+ * - run in flight, caller does not need fresh data: join it;
+ * - run in flight, caller asked for refresh: queue exactly one follow-up
+ *   run (further refresh callers join/upgrade that queued run), so a
+ *   refresh never receives the possibly-cached in-flight result.
+ */
+export function createCollectionCoalescer(runCollection) {
+    let inFlight = null;
+    let queued = null;
+
+    function start(flags) {
+        const entry = { flags: { ...flags }, promise: null };
+        entry.promise = (async () => {
+            try {
+                return await runCollection(entry.flags);
+            } finally {
+                if (inFlight === entry) inFlight = null;
+            }
+        })();
+        inFlight = entry;
+        return entry;
+    }
+
+    return function schedule(flags = {}) {
+        const wantsRefresh = Boolean(flags.forceLive || flags.forceSub);
+        if (queued) {
+            queued.flags.forceLive = queued.flags.forceLive || Boolean(flags.forceLive);
+            queued.flags.forceSub = queued.flags.forceSub || Boolean(flags.forceSub);
+            return queued.promise;
+        }
+        if (!inFlight) return start(flags).promise;
+        if (!wantsRefresh) return inFlight.promise;
+        const entry = {
+            flags: { forceLive: Boolean(flags.forceLive), forceSub: Boolean(flags.forceSub) },
+            promise: null
+        };
+        queued = entry;
+        const previous = inFlight.promise;
+        entry.promise = (async () => {
+            try { await previous; } catch { /* follow-up still runs */ }
+            if (queued === entry) queued = null;
+            return start(entry.flags).promise;
+        })();
+        return entry.promise;
+    };
+}
+
+function isLoopbackRequest(req) {
+    const addr = req?.socket?.remoteAddress || req?.ip || '';
+    return isLoopbackHostname(addr);
+}
+
+function hasValidApiKey(req, cfg) {
+    if (!cfg?.apiKey) return false;
+    const authHeader = req?.headers?.['authorization'];
+    const xApiKey = req?.headers?.['x-api-key'];
+    const provided = typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7)
+        : xApiKey;
+    return typeof provided === 'string' && provided.length > 0 && provided === cfg.apiKey;
+}
+
+/**
+ * CSRF / DNS-rebinding guard for control endpoints. Returns null when the
+ * request is authorized, otherwise a short reason string.
+ * - A valid apiKey authorizes from anywhere (a cross-origin browser page
+ *   cannot attach Authorization/x-api-key without a CORS preflight, and
+ *   CORS here only allows loopback origins).
+ * - Otherwise the socket must be loopback AND any Origin/Referer the
+ *   browser sent must be loopback AND the Host header must be loopback
+ *   (a rebound DNS name pointing at 127.0.0.1 fails the Host check).
+ * - Local CLI tools send no Origin/Referer and a loopback Host: allowed.
+ */
+export function controlRequestBlockReason(req, cfg = config) {
+    if (hasValidApiKey(req, cfg)) return null;
+    if (!isLoopbackRequest(req)) return 'not-loopback';
+    const headers = req?.headers || {};
+    if (headers.origin) {
+        const host = hostnameFromUrlHeader(headers.origin);
+        if (!host || !isLoopbackHostname(host)) return 'cross-origin';
+    }
+    if (headers.referer) {
+        const host = hostnameFromUrlHeader(headers.referer);
+        if (host && !isLoopbackHostname(host)) return 'cross-origin-referer';
+    }
+    if (headers.host) {
+        const host = hostnameFromHostHeader(headers.host);
+        if (!host || !isLoopbackHostname(host)) return 'non-loopback-host';
+    }
+    if (headers['sec-fetch-site'] === 'cross-site') return 'cross-site-fetch';
+    return null;
+}
+
+export function isAuthorizedControlRequest(req, cfg = config) {
+    return controlRequestBlockReason(req, cfg) === null;
 }
 
 const app = express();
@@ -68,7 +423,7 @@ async function ensureInitialized() {
         } catch (error) {
             initError = error;
             initPromise = null; // Allow retry on failure
-            logger.error('[Server] Failed to initialize account manager:', error.message);
+            logger.error('[Server] Failed to initialize account manager:', errorMessageOf(error));
             throw error;
         }
     })();
@@ -137,15 +492,22 @@ app.use((req, res, next) => {
 
 // API Key authentication middleware for /v1/* endpoints
 app.use('/v1', (req, res, next) => {
-    // Skip validation only outside production or when explicitly opted out
     if (!config.apiKey) {
-        if (process.env.NODE_ENV === 'production' && process.env.ATC_ALLOW_NO_API_KEY !== 'true') {
-            logger.warn(`[API] Rejected request from ${req.ip}: apiKey is not configured in production`);
+        const bindHost = getEffectiveBindHost();
+        if (apiKeyRequired({
+            bindHost,
+            apiKey: config.apiKey,
+            nodeEnv: process.env.NODE_ENV,
+            allowNoApiKey: process.env.ATC_ALLOW_NO_API_KEY
+        })) {
+            logger.warn(`[API] Rejected request from ${req.ip}: apiKey is not configured (bindHost=${bindHost})`);
             return res.status(401).json({
                 type: 'error',
                 error: {
                     type: 'authentication_error',
-                    message: 'Server API key is not configured'
+                    message: isLoopbackBindHost(bindHost)
+                        ? 'Server API key is not configured'
+                        : 'Server API key is not configured; an apiKey is required when binding beyond loopback'
                 }
             });
         }
@@ -179,24 +541,10 @@ app.use('/v1', (req, res, next) => {
 // Setup usage statistics middleware
 usageStats.setupMiddleware(app);
 
-function isLoopbackRequest(req) {
-    const addr = req.socket?.remoteAddress || req.ip || '';
-    return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
-}
-
-function isAuthorizedControlRequest(req) {
-    if (isLoopbackRequest(req)) return true;
-    if (config.apiKey) {
-        const authHeader = req.headers['authorization'];
-        const xApiKey = req.headers['x-api-key'];
-        const provided = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : xApiKey;
-        if (provided === config.apiKey) return true;
-    }
-    return false;
-}
-
 function requireLocalControl(req, res, next) {
-    if (isAuthorizedControlRequest(req)) return next();
+    const reason = controlRequestBlockReason(req);
+    if (!reason) return next();
+    logger.warn(`[API] Blocked control request ${req.method} ${req.originalUrl || req.url}: ${reason}`);
     return res.status(403).json({
         type: 'error',
         error: { type: 'permission_error', message: 'Control endpoints are restricted to local loopback.' }
@@ -295,49 +643,35 @@ app.get('/', (req, res) => {
 });
 
 /**
- * Parse error message to extract error type, status code, and user-friendly message
+ * parseError + structural no-accounts diagnosis: if the pool is empty /
+ * all disabled / all invalid, that is the real cause even when a handler
+ * reported a rate limit or hourly cap.
  */
-function parseError(error) {
-    let errorType = 'api_error';
-    let statusCode = 500;
-    let errorMessage = error.message;
-
-    if (error.message.includes('401') || error.message.includes('UNAUTHENTICATED')) {
-        errorType = 'authentication_error';
-        statusCode = 401;
-        errorMessage = 'Authentication failed. Make sure Antigravity is running with a valid token.';
-    } else if (error.message.includes('429') || error.message.includes('RESOURCE_EXHAUSTED') || error.message.includes('QUOTA_EXHAUSTED') || error.message.includes('RATE_LIMITED')) {
-        errorType = 'rate_limit_error';  // Standard Anthropic rate_limit_error allows Claude Code & subagents to auto-retry gracefully
-        statusCode = 429;  // Standard 429 prevents premature subagent termination
-
-        // Try to extract the quota reset time from the error
-        const resetMatch = error.message.match(/quota will reset after ([\dh\dm\ds]+)/i);
-        // Try to extract model from our error format "Rate limited on <model>" or JSON format
-        const modelMatch = error.message.match(/Rate limited on ([^.]+)\./) || error.message.match(/"model":\s*"([^"]+)"/) || error.message.match(/on ([a-zA-Z0-9._-]+)\./);
-        const model = modelMatch ? modelMatch[1] : 'the model';
-
-        if (resetMatch) {
-            errorMessage = `RESOURCE_EXHAUSTED: You have exhausted your capacity on ${model}. Quota will reset after ${resetMatch[1]}.`;
-        } else {
-            errorMessage = `RESOURCE_EXHAUSTED: You have exhausted your capacity on ${model}. Please wait for your quota to reset.`;
-        }
-    } else if (error.message.includes('invalid_request_error') || error.message.includes('INVALID_ARGUMENT')) {
-        errorType = 'invalid_request_error';
-        statusCode = 400;
-        const msgMatch = error.message.match(/"message":"([^"]+)"/);
-        if (msgMatch) errorMessage = msgMatch[1];
-    } else if (error.message.includes('All endpoints failed')) {
-        errorType = 'api_error';
-        statusCode = 503;
-        errorMessage = 'Unable to connect to Claude API. Check that Antigravity is running.';
-    } else if (error.message.includes('PERMISSION_DENIED')) {
-        errorType = 'permission_error';
-        statusCode = 403;
-        errorMessage = errorMessage;
+function parseRequestError(error) {
+    const parsed = parseError(error);
+    const message = errorMessageOf(error);
+    if (/^No accounts available\b/.test(message) || /hourly/i.test(message) || parsed.statusCode === 429) {
+        try {
+            const diagnosis = diagnoseNoAccounts(accountManager.getAllAccounts());
+            if (diagnosis) {
+                return { errorType: 'api_error', statusCode: 503, errorMessage: diagnosis.message, isPermanentAuth: diagnosis.reason === 'all-invalid' };
+            }
+        } catch { /* diagnosis is best-effort; keep the original error */ }
     }
-
-    return { errorType, statusCode, errorMessage };
+    return parsed;
 }
+
+function setRetryAfterHeader(res, errorMessage) {
+    let retrySec = 60;
+    const durMatch = String(errorMessage || '').match(/(\d+)h(\d+)m(\d+)s|(\d+)m(\d+)s|(\d+)s/i);
+    if (durMatch) {
+        if (durMatch[1]) retrySec = parseInt(durMatch[1], 10) * 3600 + parseInt(durMatch[2], 10) * 60 + parseInt(durMatch[3], 10);
+        else if (durMatch[4]) retrySec = parseInt(durMatch[4], 10) * 60 + parseInt(durMatch[5], 10);
+        else if (durMatch[6]) retrySec = parseInt(durMatch[6], 10);
+    }
+    if (!res.headersSent) res.setHeader('Retry-After', retrySec.toString());
+}
+
 
 // Request logging middleware
 app.use((req, res, next) => {
@@ -400,18 +734,30 @@ app.all(['/api/accounts/reload', '/reload'], async (req, res) => {
         await accountManager.reload();
         res.json({ status: 'ok', message: 'Accounts and config reloaded from disk' });
     } catch (err) {
-        res.status(500).json({ status: 'error', error: err.message });
+        if (!res.headersSent) res.status(500).json({ status: 'error', error: errorMessageOf(err) });
     }
 });
 
 /**
- * Graceful shutdown endpoint
+ * Graceful shutdown endpoint. index.js registers its shutdown routine
+ * (closes the HTTP server, removes only its own pid/lock files) via
+ * setShutdownHandler; without a registered handler (server.js used
+ * standalone) we fall back to exiting directly.
  */
+let shutdownHandler = null;
+export function setShutdownHandler(handler) {
+    shutdownHandler = typeof handler === 'function' ? handler : null;
+}
+
 app.post('/api/shutdown', (req, res) => {
     res.json({ status: 'ok', message: 'Proxy shutting down' });
     setTimeout(() => {
         logger.info('[Server] Gracefully exited via shutdown endpoint');
-        process.exit(0);
+        if (shutdownHandler) {
+            shutdownHandler();
+        } else {
+            process.exit(0);
+        }
     }, 150);
 });
 
@@ -439,7 +785,10 @@ function classifyInvalidStatus(account) {
     return 'invalid';
 }
 
-let accountLimitsInFlight = null;
+// In-flight /health?refresh=true probe; concurrent refresh callers wait
+// for it and then serve the freshly updated cache instead of starting a
+// second multi-account upstream probe.
+let healthRefreshInFlight = null;
 
 /*
  * Serve /health from in-memory quota state by default (zero upstream Google API
@@ -447,13 +796,24 @@ let accountLimitsInFlight = null;
  * simultaneous multi-account bursts. Pass ?refresh=true for sequential live probe.
  */
 app.get('/health', async (req, res) => {
+    let releaseHealthRefresh = null;
     try {
         if (!isAuthorizedControlRequest(req)) {
             return res.json({ status: 'ok', timestamp: new Date().toISOString() });
         }
         await ensureInitialized();
         const start = Date.now();
-        const liveProbe = req.query.refresh === 'true';
+        let liveProbe = req.query.refresh === 'true';
+        if (liveProbe) {
+            if (healthRefreshInFlight) {
+                // Dedup: another refresh is already probing upstream.
+                // Wait for it, then answer from the updated cache.
+                await healthRefreshInFlight.catch(() => {});
+                liveProbe = false;
+            } else {
+                healthRefreshInFlight = new Promise((resolve) => { releaseHealthRefresh = resolve; });
+            }
+        }
 
         const status = accountManager.getStatus();
         const allAccounts = accountManager.getAllAccounts();
@@ -517,7 +877,7 @@ app.get('/health', async (req, res) => {
                     models: formatQuotaMap(quotas)
                 });
             } catch (error) {
-                if (error.message?.startsWith('ACCOUNT_BANNED:')) {
+                if (errorMessageOf(error).startsWith('ACCOUNT_BANNED:')) {
                     accountManager.markInvalid(account.email, 'Account suspended / ToS restriction by Google');
                     dirty = true;
                     detailedAccounts.push({
@@ -526,12 +886,12 @@ app.get('/health', async (req, res) => {
                         error: 'Account suspended / ToS restriction by Google',
                         models: {}
                     });
-                } else if (error.message?.startsWith('VALIDATION_REQUIRED:')) {
-                    accountManager.markInvalid(account.email, 'Account requires verification (403)', error.verifyUrl || null);
+                } else if (errorMessageOf(error).startsWith('VALIDATION_REQUIRED:')) {
+                    accountManager.markInvalid(account.email, 'Account requires verification (403)', error?.verifyUrl || null);
                     dirty = true;
                     detailedAccounts.push({
                         ...baseInfo,
-                        verifyUrl: error.verifyUrl || null,
+                        verifyUrl: error?.verifyUrl || null,
                         status: 'verify-required',
                         error: 'Account requires verification (403)',
                         models: {}
@@ -540,7 +900,7 @@ app.get('/health', async (req, res) => {
                     detailedAccounts.push({
                         ...baseInfo,
                         status: 'error',
-                        error: error.message,
+                        error: errorMessageOf(error),
                         models: formatQuotaMap(account.quota?.models || {})
                     });
                 }
@@ -582,11 +942,18 @@ app.get('/health', async (req, res) => {
 
     } catch (error) {
         logger.error('[API] Health check failed:', error);
-        res.status(503).json({
-            status: 'error',
-            error: error.message,
-            timestamp: new Date().toISOString()
-        });
+        if (!res.headersSent) {
+            res.status(503).json({
+                status: 'error',
+                error: errorMessageOf(error),
+                timestamp: new Date().toISOString()
+            });
+        }
+    } finally {
+        if (releaseHealthRefresh) {
+            healthRefreshInFlight = null;
+            releaseHealthRefresh();
+        }
     }
 });
 
@@ -595,17 +962,9 @@ app.get('/health', async (req, res) => {
  * cache (default 300s) instead of firing 2*N parallel Cloud Code requests across
  * all consumer accounts on every UI refresh.
  */
-app.get('/account-limits', async (req, res) => {
-    try {
-        await ensureInitialized();
-        const format = req.query.format || 'json';
-        const includeHistory = req.query.includeHistory === 'true';
-        const forceLive = req.query.refresh === 'true';
-        const forceSub = req.query.refreshSubscription === 'true';
+async function collectAccountLimits({ forceLive = false, forceSub = false } = {}) {
         const ttlMs = Math.max(0, (config?.quotaRefreshTtlSec ?? 300) * 1000);
         const subTtlMs = 60 * 60 * 1000;
-
-        const runLimitsCollection = async () => {
             const allAccounts = accountManager.getAllAccounts();
             const results = [];
             let didNetworkCall = false;
@@ -659,13 +1018,18 @@ app.get('/account-limits', async (req, res) => {
 
                     if (forceSub || !subFresh) {
                         const sub = await getSubscriptionTier(token, account.email);
-                        tier = sub.tier;
                         projectId = sub.projectId || projectId;
-                        account.subscription = {
-                            tier,
-                            projectId,
-                            detectedAt: Date.now()
-                        };
+                        if (sub.tier && sub.tier !== 'unknown') {
+                            tier = sub.tier;
+                            account.subscription = {
+                                tier,
+                                projectId,
+                                detectedAt: Date.now()
+                            };
+                        } else {
+                            // Network/upstream failure: keep previously known tier, don't persist 'unknown'
+                            tier = account.subscription?.tier || tier || 'unknown';
+                        }
                     }
 
                     const quotas = await getModelQuotas(token, projectId, account.email);
@@ -682,7 +1046,7 @@ app.get('/account-limits', async (req, res) => {
                         models: quotas
                     });
                 } catch (error) {
-                    if (error.message?.startsWith('ACCOUNT_BANNED:')) {
+                    if (errorMessageOf(error).startsWith('ACCOUNT_BANNED:')) {
                         const banMsg = 'Account suspended / ToS restriction by Google';
                         accountManager.markInvalid(account.email, banMsg);
                         dirty = true;
@@ -693,14 +1057,14 @@ app.get('/account-limits', async (req, res) => {
                             subscription: account.subscription || { tier: 'unknown', projectId: null },
                             models: {}
                         });
-                    } else if (error.message?.startsWith('VALIDATION_REQUIRED:')) {
+                    } else if (errorMessageOf(error).startsWith('VALIDATION_REQUIRED:')) {
                         const verifyMsg = 'Account requires verification (403)';
-                        accountManager.markInvalid(account.email, verifyMsg, error.verifyUrl || null);
+                        accountManager.markInvalid(account.email, verifyMsg, error?.verifyUrl || null);
                         dirty = true;
                         results.push({
                             email: account.email,
                             status: 'verify-required',
-                            verifyUrl: error.verifyUrl || null,
+                            verifyUrl: error?.verifyUrl || null,
                             error: verifyMsg,
                             subscription: account.subscription || { tier: 'unknown', projectId: null },
                             models: {}
@@ -709,7 +1073,7 @@ app.get('/account-limits', async (req, res) => {
                         results.push({
                             email: account.email,
                             status: 'error',
-                            error: error.message,
+                            error: errorMessageOf(error),
                             subscription: account.subscription || { tier: 'unknown', projectId: null },
                             models: account.quota?.models || {}
                         });
@@ -724,17 +1088,21 @@ app.get('/account-limits', async (req, res) => {
             }
 
             return results;
-        };
+}
 
-        let accountLimits;
-        if (accountLimitsInFlight) {
-            accountLimits = await accountLimitsInFlight;
-        } else {
-            accountLimitsInFlight = runLimitsCollection().finally(() => {
-                accountLimitsInFlight = null;
-            });
-            accountLimits = await accountLimitsInFlight;
-        }
+// Refresh requests arriving mid-collection queue one follow-up run
+// instead of silently receiving the in-flight (possibly cached) result.
+const scheduleAccountLimits = createCollectionCoalescer(collectAccountLimits);
+
+app.get('/account-limits', async (req, res) => {
+    try {
+        await ensureInitialized();
+        const format = req.query.format || 'json';
+        const includeHistory = req.query.includeHistory === 'true';
+        const accountLimits = await scheduleAccountLimits({
+            forceLive: req.query.refresh === 'true',
+            forceSub: req.query.refreshSubscription === 'true'
+        });
 
         // Collect all unique model IDs
         const allModelIds = new Set();
@@ -923,10 +1291,12 @@ app.get('/account-limits', async (req, res) => {
 
         res.json(responseData);
     } catch (error) {
-        res.status(500).json({
-            status: 'error',
-            error: error.message
-        });
+        if (!res.headersSent) {
+            res.status(500).json({
+                status: 'error',
+                error: errorMessageOf(error)
+            });
+        }
     }
 });
 
@@ -946,10 +1316,12 @@ app.post('/refresh-token', async (req, res) => {
             message: 'Token caches cleared and refreshed'
         });
     } catch (error) {
-        res.status(500).json({
-            status: 'error',
-            error: error.message
-        });
+        if (!res.headersSent) {
+            res.status(500).json({
+                status: 'error',
+                error: errorMessageOf(error)
+            });
+        }
     }
 });
 
@@ -959,13 +1331,21 @@ app.post('/refresh-token', async (req, res) => {
 app.get('/v1/models', async (req, res) => {
     try {
         await ensureInitialized();
-        const { account } = accountManager.selectAccount();
+        // Read-only account pick: selectAccount() would advance rotation
+        // (and persist lastUsed) on a plain GET. Prefer the current
+        // account, else the first usable one, without mutating state.
+        const allAccounts = accountManager.getAllAccounts();
+        const current = accountManager.getCurrentAccount();
+        const account = (current && !current.isInvalid && current.enabled !== false)
+            ? current
+            : (allAccounts.find(a => a && !a.isInvalid && a.enabled !== false) || null);
         if (!account) {
+            const diagnosis = diagnoseNoAccounts(allAccounts);
             return res.status(503).json({
                 type: 'error',
                 error: {
                     type: 'api_error',
-                    message: 'No accounts available'
+                    message: diagnosis?.message || 'No accounts available'
                 }
             });
         }
@@ -1013,11 +1393,12 @@ app.get('/v1/models', async (req, res) => {
         res.json(models);
     } catch (error) {
         logger.error('[API] Error listing models:', error);
+        if (res.headersSent) return;
         res.status(500).json({
             type: 'error',
             error: {
                 type: 'api_error',
-                message: error.message
+                message: errorMessageOf(error)
             }
         });
     }
@@ -1029,14 +1410,21 @@ app.get('/v1/models', async (req, res) => {
  */
 app.post('/v1/messages/count_tokens', (req, res) => {
     try {
-        const inputTokens = estimateAnthropicInputTokens(req.body || {});
+        // Local estimate only: no upstream call, so no pinnedAccount/signal.
+        if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+            return res.status(400).json({
+                type: 'error',
+                error: { type: 'invalid_request_error', message: 'Request body must be a JSON object' }
+            });
+        }
+        const inputTokens = estimateAnthropicInputTokens(req.body);
         res.json({ input_tokens: inputTokens });
     } catch (err) {
         res.status(400).json({
             type: 'error',
             error: {
                 type: 'invalid_request_error',
-                message: err.message || 'Failed to estimate input tokens'
+                message: errorMessageOf(err) || 'Failed to estimate input tokens'
             }
         });
     }
@@ -1053,7 +1441,29 @@ app.post('/v1/messages/count_tokens', (req, res) => {
  */
 app.post('/v1/messages', async (req, res) => {
     const reqStartMs = Date.now();
-    let originalRequestedModel = req.body?.model || 'claude-3-5-sonnet-20241022';
+    // Validate shape before any init/network work (incl. isValidModel).
+    const validationError = validateMessagesRequest(req.body);
+    if (validationError) {
+        return res.status(400).json({
+            type: 'error',
+            error: { type: 'invalid_request_error', message: validationError }
+        });
+    }
+
+    // Abort upstream work when the client goes away. res 'close' (not req
+    // 'close', which also fires once the request body has been consumed)
+    // with writableEnded still false means the client disconnected.
+    const abortController = new AbortController();
+    let clientGone = false;
+    res.on('close', () => {
+        if (!res.writableEnded) {
+            clientGone = true;
+            abortController.abort();
+        }
+    });
+    const isClientGone = () => clientGone || abortController.signal.aborted || res.destroyed;
+
+    let originalRequestedModel = req.body.model;
     let resolvedModelId = originalRequestedModel;
     let selectedAccountEmail = null;
 
@@ -1121,10 +1531,19 @@ app.post('/v1/messages', async (req, res) => {
          */
         accountManager.clearExpiredLimits();
 
+        // Per-session UUID routing: pin to the bound account when the
+        // binding carries a valid email+index, otherwise no pin.
+        const pinnedAccount = pinnedAccountFromBinding(req.atcSession);
+
         // Validate unfamiliar model IDs without mutating strategy rotation state
         const isKnownFamilyPrefix = modelId.startsWith('claude-') || modelId.startsWith('gemini-');
         if (!isKnownFamilyPrefix) {
-            const validationAccount = accountManager.getCurrentAccount();
+            const pinned = pinnedAccount
+                ? accountManager.getAllAccounts().find(a => a?.email === pinnedAccount.email)
+                : null;
+            const validationAccount = (pinned && !pinned.isInvalid)
+                ? pinned
+                : accountManager.getCurrentAccount();
             if (validationAccount && !validationAccount.isInvalid) {
                 const token = await accountManager.getTokenForAccount(validationAccount);
                 const projectId = validationAccount.subscription?.projectId || null;
@@ -1133,17 +1552,6 @@ app.post('/v1/messages', async (req, res) => {
                     throw new Error(`invalid_request_error: Invalid model: ${modelId}. Use /v1/models to see available models.`);
                 }
             }
-        }
-
-        // Validate required fields
-        if (!messages || !Array.isArray(messages)) {
-            return res.status(400).json({
-                type: 'error',
-                error: {
-                    type: 'invalid_request_error',
-                    message: 'messages is required and must be an array'
-                }
-            });
         }
 
         // Filter out "count" requests (often automated background checks)
@@ -1163,7 +1571,11 @@ app.post('/v1/messages', async (req, res) => {
             thinking,
             top_p,
             top_k,
-            temperature
+            temperature,
+            // Handler contract: optional pinnedAccount {email, index} and
+            // an AbortSignal that fires on client disconnect.
+            ...(pinnedAccount ? { pinnedAccount } : {}),
+            signal: abortController.signal
         };
 
         logger.info(`[API] Request for model: ${request.model}, stream: ${!!stream}`);
@@ -1190,10 +1602,46 @@ app.post('/v1/messages', async (req, res) => {
             let reportedInTok = 0;
             let reportedOutTok = 0;
 
+            // Write one SSE chunk honouring backpressure: when write()
+            // returns false, wait for drain (or close) before continuing.
+            // Never writes after the response has ended/been destroyed.
+            const writeChunk = async (chunk) => {
+                if (res.writableEnded || res.destroyed) return false;
+                const flushed = res.write(chunk);
+                if (res.flush) res.flush();
+                if (!flushed) {
+                    await new Promise((resolve) => {
+                        const done = () => {
+                            res.removeListener('drain', done);
+                            res.removeListener('close', done);
+                            resolve();
+                        };
+                        res.once('drain', done);
+                        res.once('close', done);
+                    });
+                }
+                return !res.writableEnded && !res.destroyed;
+            };
+
             try {
                 const generator = sendMessageStream(request, accountManager, FALLBACK_ENABLED, onAccountSelected);
                 const firstResult = await generator.next();
                 ttftMs = Date.now() - reqStartMs;
+                if (isClientGone()) {
+                    try { await generator.return?.(); } catch { /* already gone */ }
+                    usageStats.recordTelemetry({
+                        reqModel: originalRequestedModel || modelId,
+                        targetModel: resolvedModelId,
+                        account: selectedAccountEmail,
+                        status: 499,
+                        durationMs: Date.now() - reqStartMs,
+                        ttftMs,
+                        inputTokens: estimatedInTok,
+                        outputTokens: 0,
+                        errorType: 'client_disconnected'
+                    });
+                    return;
+                }
 
                 res.status(200);
                 res.setHeader('Content-Type', 'text/event-stream');
@@ -1229,33 +1677,48 @@ app.post('/v1/messages', async (req, res) => {
 
                 if (!firstResult.done) {
                     const evt = formatEventForClient(firstResult.value);
-                    res.write(`event: ${evt.type}\ndata: ${JSON.stringify(evt)}\n\n`);
-                    if (res.flush) res.flush();
+                    await writeChunk(`event: ${evt.type}\ndata: ${JSON.stringify(evt)}\n\n`);
                 }
 
                 for await (const event of generator) {
+                    if (isClientGone()) break;
                     const evt = formatEventForClient(event);
-                    res.write(`event: ${evt.type}\ndata: ${JSON.stringify(evt)}\n\n`);
-                    if (res.flush) res.flush();
+                    const open = await writeChunk(`event: ${evt.type}\ndata: ${JSON.stringify(evt)}\n\n`);
+                    if (!open) break;
                 }
 
                 usageStats.recordTelemetry({
                     reqModel: originalRequestedModel || modelId,
                     targetModel: resolvedModelId,
                     account: selectedAccountEmail,
-                    status: 200,
+                    status: isClientGone() ? 499 : 200,
                     durationMs: Date.now() - reqStartMs,
                     ttftMs,
                     inputTokens: reportedInTok || estimatedInTok,
-                    outputTokens: reportedOutTok
+                    outputTokens: reportedOutTok,
+                    ...(isClientGone() ? { errorType: 'client_disconnected' } : {})
                 });
 
-                res.end();
+                if (!res.writableEnded && !res.destroyed) res.end();
 
             } catch (error) {
+                if (isClientGone()) {
+                    usageStats.recordTelemetry({
+                        reqModel: originalRequestedModel || modelId,
+                        targetModel: resolvedModelId,
+                        account: selectedAccountEmail,
+                        status: 499,
+                        durationMs: Date.now() - reqStartMs,
+                        ttftMs,
+                        inputTokens: reportedInTok || estimatedInTok,
+                        outputTokens: reportedOutTok,
+                        errorType: 'client_disconnected'
+                    });
+                    return;
+                }
                 if (!res.headersSent) {
                     logger.error('[API] Initial stream error:', error);
-                    const { errorType, statusCode, errorMessage } = parseError(error);
+                    const { errorType, statusCode, errorMessage } = parseRequestError(error);
                     usageStats.recordTelemetry({
                         reqModel: originalRequestedModel || modelId,
                         targetModel: resolvedModelId,
@@ -1268,16 +1731,7 @@ app.post('/v1/messages', async (req, res) => {
                         errorType
                     });
 
-                    if (statusCode === 429) {
-                        let retrySec = 60;
-                        const durMatch = errorMessage.match(/(\d+)h(\d+)m(\d+)s|(\d+)m(\d+)s|(\d+)s/i);
-                        if (durMatch) {
-                            if (durMatch[1]) retrySec = parseInt(durMatch[1], 10) * 3600 + parseInt(durMatch[2], 10) * 60 + parseInt(durMatch[3], 10);
-                            else if (durMatch[4]) retrySec = parseInt(durMatch[4], 10) * 60 + parseInt(durMatch[5], 10);
-                            else if (durMatch[6]) retrySec = parseInt(durMatch[6], 10);
-                        }
-                        res.setHeader('Retry-After', retrySec.toString());
-                    }
+                    if (statusCode === 429) setRetryAfterHeader(res, errorMessage);
 
                     return res.status(statusCode).json({
                         type: 'error',
@@ -1289,7 +1743,7 @@ app.post('/v1/messages', async (req, res) => {
                 }
 
                 logger.error('[API] Mid-stream error:', error);
-                const { errorType, statusCode, errorMessage } = parseError(error);
+                const { errorType, statusCode, errorMessage } = parseRequestError(error);
                 usageStats.recordTelemetry({
                     reqModel: originalRequestedModel || modelId,
                     targetModel: resolvedModelId,
@@ -1302,15 +1756,29 @@ app.post('/v1/messages', async (req, res) => {
                     errorType
                 });
 
-                res.write(`event: error\ndata: ${JSON.stringify({
+                await writeChunk(`event: error\ndata: ${JSON.stringify({
                     type: 'error',
                     error: { type: errorType, message: errorMessage }
                 })}\n\n`);
-                res.end();
+                if (!res.writableEnded && !res.destroyed) res.end();
             }
 
         } else {
             const response = await sendMessage(request, accountManager, FALLBACK_ENABLED, onAccountSelected);
+            if (isClientGone()) {
+                usageStats.recordTelemetry({
+                    reqModel: originalRequestedModel || modelId,
+                    targetModel: resolvedModelId,
+                    account: selectedAccountEmail,
+                    status: 499,
+                    durationMs: Date.now() - reqStartMs,
+                    ttftMs: Date.now() - reqStartMs,
+                    inputTokens: estimatedInTok,
+                    outputTokens: 0,
+                    errorType: 'client_disconnected'
+                });
+                return;
+            }
             const usage = response?.usage || {};
             usageStats.recordTelemetry({
                 reqModel: originalRequestedModel || modelId,
@@ -1325,13 +1793,27 @@ app.post('/v1/messages', async (req, res) => {
             if (originalRequestedModel && response) {
                 response.model = originalRequestedModel;
             }
-            res.json(response);
+            if (!res.writableEnded && !res.destroyed) res.json(response);
         }
 
     } catch (error) {
+        if (isClientGone()) {
+            usageStats.recordTelemetry({
+                reqModel: originalRequestedModel || 'unknown',
+                targetModel: resolvedModelId || 'unknown',
+                account: selectedAccountEmail,
+                status: 499,
+                durationMs: Date.now() - reqStartMs,
+                ttftMs: null,
+                inputTokens: 0,
+                outputTokens: 0,
+                errorType: 'client_disconnected'
+            });
+            return;
+        }
         logger.error('[API] Error:', error);
 
-        let { errorType, statusCode, errorMessage } = parseError(error);
+        let { errorType, statusCode, errorMessage, isPermanentAuth } = parseRequestError(error);
         usageStats.recordTelemetry({
             reqModel: originalRequestedModel || 'unknown',
             targetModel: resolvedModelId || 'unknown',
@@ -1344,8 +1826,10 @@ app.post('/v1/messages', async (req, res) => {
             errorType
         });
 
-        // For auth errors, clear only the affected account's cache
-        if (errorType === 'authentication_error') {
+        // For transient auth errors, clear only the affected account's
+        // cache. Permanent auth failures (banned/invalid/re-auth needed)
+        // keep their real message instead of a misleading "retry" note.
+        if (errorType === 'authentication_error' && !isPermanentAuth) {
             logger.warn('[API] Token might be expired, clearing affected account cache...');
             try {
                 accountManager.clearProjectCache(selectedAccountEmail);
@@ -1362,22 +1846,15 @@ app.post('/v1/messages', async (req, res) => {
         // Check if headers have already been sent (for streaming that failed mid-way)
         if (res.headersSent) {
             logger.warn('[API] Headers already sent, writing error as SSE event');
-            res.write(`event: error\ndata: ${JSON.stringify({
-                type: 'error',
-                error: { type: errorType, message: errorMessage }
-            })}\n\n`);
-            res.end();
-        } else {
-            if (statusCode === 429) {
-                let retrySec = 60;
-                const durMatch = errorMessage.match(/(\d+)h(\d+)m(\d+)s|(\d+)m(\d+)s|(\d+)s/i);
-                if (durMatch) {
-                    if (durMatch[1]) retrySec = parseInt(durMatch[1], 10) * 3600 + parseInt(durMatch[2], 10) * 60 + parseInt(durMatch[3], 10);
-                    else if (durMatch[4]) retrySec = parseInt(durMatch[4], 10) * 60 + parseInt(durMatch[5], 10);
-                    else if (durMatch[6]) retrySec = parseInt(durMatch[6], 10);
-                }
-                res.setHeader('Retry-After', retrySec.toString());
+            if (!res.writableEnded && !res.destroyed) {
+                res.write(`event: error\ndata: ${JSON.stringify({
+                    type: 'error',
+                    error: { type: errorType, message: errorMessage }
+                })}\n\n`);
+                res.end();
             }
+        } else if (!res.writableEnded && !res.destroyed) {
+            if (statusCode === 429) setRetryAfterHeader(res, errorMessage);
 
             res.status(statusCode).json({
                 type: 'error',
@@ -1405,6 +1882,40 @@ app.use('*', (req, res) => {
         error: {
             type: 'not_found_error',
             message: `Endpoint ${req.method} ${req.originalUrl} not found`
+        }
+    });
+});
+
+/**
+ * Final error handler: body-parser failures (malformed JSON, oversized
+ * payload) and anything an async handler let escape become Anthropic-
+ * shaped JSON instead of Express's default HTML error page / a hung
+ * request (Express 4 does not catch async rejections itself).
+ */
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+    if (res.headersSent || res.writableEnded || res.destroyed) return;
+    const rawStatus = [err?.status, err?.statusCode]
+        .find(s => Number.isInteger(s) && s >= 400 && s <= 599);
+    if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && rawStatus === 400)) {
+        return res.status(400).json({
+            type: 'error',
+            error: { type: 'invalid_request_error', message: 'Request body is not valid JSON' }
+        });
+    }
+    if (err?.type === 'entity.too.large') {
+        return res.status(413).json({
+            type: 'error',
+            error: { type: 'invalid_request_error', message: 'Request body is too large' }
+        });
+    }
+    const statusCode = rawStatus || 500;
+    logger.error('[API] Unhandled error:', err);
+    return res.status(statusCode).json({
+        type: 'error',
+        error: {
+            type: statusCode === 400 ? 'invalid_request_error' : 'api_error',
+            message: errorMessageOf(err)
         }
     });
 });

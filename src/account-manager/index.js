@@ -2,6 +2,14 @@
  * Account Manager
  * Manages multiple Antigravity accounts with configurable selection strategies,
  * automatic failover, and smart cooldown for rate-limited accounts.
+ *
+ * Contracts with storage (src/account-manager/storage.js):
+ * - saveAccounts() throws on write failure; saveToDisk() propagates that to
+ *   callers who await it. Fire-and-forget internal saves log the failure
+ *   loudly instead of crashing on an unhandled rejection or swallowing it.
+ * - loadAccounts() may throw when the accounts file is corrupt beyond
+ *   recovery; initialize()/reload() log and rethrow, leaving any previously
+ *   loaded pool untouched rather than silently continuing with an empty one.
  */
 
 import { ACCOUNT_CONFIG_PATH } from '../constants.js';
@@ -25,6 +33,8 @@ import {
     isAccountCoolingDown as checkCoolingDown,
     clearAccountCooldown as clearCooldown,
     getCooldownRemaining as getCooldownMs,
+    normalizeEmail,
+    findAccountsByEmail,
     CooldownReason
 } from './rate-limits.js';
 import {
@@ -34,10 +44,34 @@ import {
     clearTokenCache as clearToken
 } from './credentials.js';
 import { createStrategy, getStrategyLabel, DEFAULT_STRATEGY } from './strategies/index.js';
+import { clampIndex } from './strategies/base-strategy.js';
+import { getModelQuotaFraction, getWeeklyQuotaFraction } from './strategies/quota-utils.js';
 import { seedModelCacheFromAccounts } from '../cloudcode/model-api.js';
 import { logger } from '../utils/logger.js';
 
 const ONE_HOUR_MS = 60 * 60 * 1000;
+
+function finitePositive(value) {
+    const n = Number(value);
+    return (Number.isFinite(n) && n > 0) ? n : 0;
+}
+
+function quotaFloor(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return 0; // 0 / invalid = disabled
+    return Math.min(0.95, n);
+}
+
+/** Identity of the credential behind an account, for cache invalidation. */
+function credentialFingerprint(account) {
+    return JSON.stringify([
+        account?.source || '',
+        account?.refreshToken || '',
+        account?.apiKey || '',
+        account?.projectId || '',
+        account?.subscription?.projectId || ''
+    ]);
+}
 
 export class AccountManager {
     #accounts = [];
@@ -47,163 +81,312 @@ export class AccountManager {
     #initialized = false;
     #strategy = null;
     #strategyName = DEFAULT_STRATEGY;
+    #strategyOverride = null; // CLI/env override, preserved across reload()
+    #strategyConfigKey = null;
+    #lifecycleChain = Promise.resolve(); // mutex for initialize()/reload()
 
-    // Per-account caches
+    // Per-account caches (keys are account emails as stored; lookups and
+    // invalidation compare normalized emails)
     #tokenCache = new Map(); // email -> { token, extractedAt }
     #projectCache = new Map(); // email -> projectId
-    #hourlyWindow = new Map(); // email -> number[] (timestamps within last 60m)
+    #hourlyWindow = new Map(); // normalized email -> number[] (timestamps, last 60m)
+    #hourlyReservations = new Map(); // reservationId -> { emailKey, timestamp }
+    #reservationCounter = 0;
 
     constructor(configPath = ACCOUNT_CONFIG_PATH, strategyName = null) {
         this.#configPath = configPath;
-        // Strategy name can be set at construction or later via initialize
         if (strategyName) {
             this.#strategyName = strategyName;
         }
     }
 
     /**
-     * Initialize the account manager by loading config
-     * @param {string} [strategyOverride] - Override strategy name (from CLI flag or env var)
+     * Initialize the account manager by loading config.
+     * Concurrent initialize()/reload() calls are serialized (mutex) and a
+     * repeat initialize() with no change is a no-op, so strategy state is
+     * not reset gratuitously. Throws when accounts cannot be loaded.
+     * @param {string} [strategyOverride] - Override strategy name (CLI flag/env)
      */
     async initialize(strategyOverride = null) {
-        if (this.#initialized) return;
+        return this.#enqueueLifecycle(() => this.#doInitialize(strategyOverride, false));
+    }
 
-        const { accounts, settings, activeIndex } = await loadAccounts(this.#configPath);
+    /**
+     * Reload accounts/config from disk. The CLI strategy override is kept,
+     * caches belonging to removed/replaced credentials are cleared, and
+     * the strategy instance (with its state) is reused when the strategy
+     * name and configuration are unchanged. On failure the previous pool
+     * stays in place and the error propagates to the caller.
+     */
+    async reload() {
+        return this.#enqueueLifecycle(async () => {
+            reloadConfig();
+            await this.#doInitialize(null, true);
+            logger.info('[AccountManager] Accounts reloaded from disk');
+        });
+    }
 
-        this.#accounts = accounts;
-        this.#settings = settings;
-        this.#currentIndex = activeIndex;
+    #enqueueLifecycle(fn) {
+        const run = this.#lifecycleChain.then(fn, fn);
+        // Keep the chain alive after a failure without swallowing it for
+        // the actual caller, who receives `run`.
+        this.#lifecycleChain = run.catch(() => {});
+        return run;
+    }
 
-        // If config exists but has no accounts, fall back to Antigravity database
-        if (this.#accounts.length === 0) {
-            logger.warn('[AccountManager] No accounts in config. Falling back to Antigravity database');
-            const { accounts: defaultAccounts, tokenCache } = loadDefaultAccount();
-            this.#accounts = defaultAccounts;
-            this.#tokenCache = tokenCache;
+    async #doInitialize(strategyOverride, forceReload) {
+        if (this.#initialized && !forceReload
+            && (strategyOverride == null || strategyOverride === this.#strategyOverride)) {
+            return; // nothing changed; keep strategy state
+        }
+        if (strategyOverride != null) {
+            this.#strategyOverride = strategyOverride;
         }
 
-        // Determine strategy: CLI override > env var > config file > default
+        let loaded;
+        try {
+            loaded = await loadAccounts(this.#configPath);
+        } catch (err) {
+            logger.error(`[AccountManager] Failed to load accounts from ${this.#configPath}: ${err.message}`);
+            throw err;
+        }
+        let { accounts, settings, activeIndex } = loaded;
+        let fallbackTokenCache = null;
+
+        if (!accounts || accounts.length === 0) {
+            logger.warn('[AccountManager] No accounts in config. Falling back to Antigravity database');
+            try {
+                const fallback = loadDefaultAccount();
+                accounts = fallback.accounts;
+                fallbackTokenCache = fallback.tokenCache;
+            } catch (err) {
+                logger.error(`[AccountManager] Failed to load default account: ${err.message}`);
+                throw err;
+            }
+        }
+        accounts = Array.isArray(accounts) ? accounts : [];
+
+        // Strategy precedence: CLI override > env var > config > constructor/default
         const configStrategy = config?.accountSelection?.strategy;
         const envStrategy = process.env.ACCOUNT_STRATEGY;
-        this.#strategyName = strategyOverride || envStrategy || configStrategy || this.#strategyName;
-
-        // Create the strategy instance
+        const strategyName = this.#strategyOverride || envStrategy || configStrategy || this.#strategyName;
         const strategyConfig = {
             ...(config?.accountSelection || {}),
             customModes: Array.isArray(config?.customModes) ? config.customModes : []
         };
-        this.#strategy = createStrategy(this.#strategyName, strategyConfig);
-        logger.info(`[AccountManager] Using ${getStrategyLabel(this.#strategyName)} selection strategy`);
+        const strategyConfigKey = `${strategyName}\0${JSON.stringify(strategyConfig)}`;
 
-        // Clear any expired rate limits
+        // Clear caches of credentials that were removed or replaced
+        // (including delete-then-re-add of the same email with a different
+        // credential): they must not serve tokens/projects/hourly counts
+        // belonging to the old credential.
+        this.#invalidateStaleCaches(accounts);
+
+        this.#accounts = accounts;
+        this.#settings = settings || {};
+        this.#currentIndex = clampIndex(activeIndex, accounts.length);
+        if (fallbackTokenCache) {
+            this.#tokenCache = fallbackTokenCache;
+        }
+
+        if (this.#strategy && this.#strategyConfigKey === strategyConfigKey) {
+            // Same strategy + config: reuse the instance so daily slots,
+            // bound accounts, drip/health/token state survive the reload.
+            this.#strategy.config = strategyConfig;
+        } else {
+            this.#strategy = createStrategy(strategyName, strategyConfig);
+            this.#strategyConfigKey = strategyConfigKey;
+            logger.info(`[AccountManager] Using ${getStrategyLabel(strategyName)} selection strategy`);
+        }
+        this.#strategyName = strategyName;
+
         this.clearExpiredLimits();
         seedModelCacheFromAccounts(this.#accounts);
-
         this.#initialized = true;
     }
 
-    /**
-     * Reload accounts from disk (force re-initialization)
-     * Useful when accounts.json is modified externally (e.g., by WebUI)
-     */
-    async reload() {
-        reloadConfig();
-        this.#initialized = false;
-        await this.initialize();
-        logger.info('[AccountManager] Accounts reloaded from disk');
+    #invalidateStaleCaches(nextAccounts) {
+        if (!this.#initialized && this.#accounts.length === 0) return;
+        const nextByEmail = new Map();
+        for (const acc of nextAccounts) {
+            const key = normalizeEmail(acc?.email);
+            if (key && !nextByEmail.has(key)) nextByEmail.set(key, acc);
+        }
+        const staleKeys = new Set();
+        for (const old of this.#accounts) {
+            const key = normalizeEmail(old?.email);
+            if (!key) continue;
+            const next = nextByEmail.get(key);
+            if (!next || credentialFingerprint(next) !== credentialFingerprint(old)) {
+                staleKeys.add(key);
+            }
+        }
+        if (staleKeys.size === 0) return;
+
+        for (const cache of [this.#tokenCache, this.#projectCache]) {
+            for (const key of [...cache.keys()]) {
+                if (staleKeys.has(normalizeEmail(key))) cache.delete(key);
+            }
+        }
+        for (const key of staleKeys) this.#hourlyWindow.delete(key);
+        for (const [id, reservation] of [...this.#hourlyReservations]) {
+            if (staleKeys.has(reservation.emailKey)) this.#hourlyReservations.delete(id);
+        }
+        logger.info(`[AccountManager] Cleared cached credentials for ${staleKeys.size} removed/replaced account(s)`);
     }
 
     isSingleAccountLocked() {
         return Boolean(config?.singleAccountLock || this.#strategyName === 'locked');
     }
 
-    /**
-     * Get the number of accounts
-     * @returns {number} Number of configured accounts
-     */
     getAccountCount() {
         return this.#accounts.length;
     }
 
     /**
-     * Check if all accounts are rate-limited
-     * @param {string} [modelId] - Optional model ID
-     * @returns {boolean} True if all accounts are rate-limited
+     * True only when waiting could help: every account is unavailable and
+     * at least one is blocked solely by an expiring cooldown/rate limit.
+     * All-invalid/disabled/empty pools return false (fail fast instead).
      */
     isAllRateLimited(modelId = null) {
         return checkAllRateLimited(this.#accounts, modelId);
     }
 
-    /**
-     * Get list of available (non-rate-limited, non-invalid) accounts
-     * @param {string} [modelId] - Optional model ID
-     * @returns {Array<Object>} Array of available account objects
-     */
     getHourlyRequestCount(email) {
-        if (!email) return 0;
-        const key = email.toLowerCase();
+        const key = normalizeEmail(email);
+        if (!key) return 0;
         const arr = this.#hourlyWindow.get(key);
         if (!arr || arr.length === 0) return 0;
         const cutoff = Date.now() - ONE_HOUR_MS;
         let firstValid = 0;
-        while (firstValid < arr.length && arr[firstValid] <= cutoff) {
-            firstValid++;
-        }
-        if (firstValid > 0) {
-            arr.splice(0, firstValid);
-        }
+        while (firstValid < arr.length && arr[firstValid] <= cutoff) firstValid++;
+        if (firstValid > 0) arr.splice(0, firstValid);
         return arr.length;
     }
 
-    #recordHourlyRequest(email) {
-        if (!email) return;
-        const key = email.toLowerCase();
-        const count = this.getHourlyRequestCount(email);
-        const arr = this.#hourlyWindow.get(key) || [];
-        if (count === 0 && arr.length === 0) {
-            this.#hourlyWindow.set(key, [Date.now()]);
-        } else {
-            arr.push(Date.now());
-        }
-    }
-
-    #getQuotaFractionForModel(account, modelId) {
-        const models = account?.quota?.models;
-        if (!models || typeof models !== 'object') return null;
-        const q = (modelId && models[modelId]) || models['gemini-3.8-flash-high'] || Object.values(models)[0];
-        return typeof q?.remainingFraction === 'number' ? q.remainingFraction : null;
-    }
-
-    #getWeeklyQuotaFraction(account) {
-        const models = account?.quota?.models;
-        if (!models || typeof models !== 'object') return null;
+    /**
+     * Reserve an hourly-cap slot at selection time. Counting here (not on
+     * success) means parallel bursts and failed attempts are all counted
+     * before the next selection runs. Returns a reservation id that the
+     * caller can pass to releaseHourlyReservation() if the request is
+     * cancelled before reaching upstream.
+     */
+    #reserveHourly(email) {
+        const key = normalizeEmail(email);
+        if (!key) return null;
         const now = Date.now();
-        let lowest = null;
-        for (const [mId, info] of Object.entries(models)) {
-            if (!info || typeof info.remainingFraction !== 'number') continue;
-            const resetMs = info.resetTime ? Math.max(0, new Date(info.resetTime).getTime() - now) : 0;
-            const isWeekly = resetMs > 24 * 3600 * 1000 || mId.toLowerCase().includes('argon') || mId.toLowerCase().includes('weekly');
-            if (isWeekly && (lowest === null || info.remainingFraction < lowest)) {
-                lowest = info.remainingFraction;
+        this.getHourlyRequestCount(email); // prune expired timestamps
+        const arr = this.#hourlyWindow.get(key) || [];
+        arr.push(now);
+        this.#hourlyWindow.set(key, arr);
+        const id = `hr-${now}-${++this.#reservationCounter}`;
+        this.#hourlyReservations.set(id, { emailKey: key, timestamp: now });
+        // Drop reservation records that have aged out of the window.
+        for (const [rid, r] of this.#hourlyReservations) {
+            if (r.timestamp <= now - ONE_HOUR_MS) this.#hourlyReservations.delete(rid);
+        }
+        return id;
+    }
+
+    /** Settle the oldest outstanding reservation for an email (keeps counting). */
+    #settleHourlyReservation(email) {
+        const key = normalizeEmail(email);
+        for (const [id, r] of this.#hourlyReservations) {
+            if (r.emailKey === key) {
+                this.#hourlyReservations.delete(id);
+                return true;
             }
         }
-        return lowest;
+        return false;
     }
 
+    /**
+     * Release a reservation made by selectAccount() when the request will
+     * not reach upstream (e.g. cancelled before sending), so it does not
+     * consume hourly cap. Accepts the reservationId from selectAccount(),
+     * an object carrying it, or an account/email (releases that account's
+     * oldest outstanding reservation). Settled reservations (already
+     * notified success/failure/rate-limit) cannot be released.
+     * @returns {boolean} True if a reservation was released
+     */
+    releaseHourlyReservation(reservation) {
+        let id = null;
+        if (typeof reservation === 'string' && reservation.startsWith('hr-')) {
+            id = reservation;
+        } else if (reservation && typeof reservation === 'object') {
+            id = reservation.reservationId || reservation.id || null;
+            if (!id && reservation.email) return this.releaseHourlyReservation(reservation.email);
+        } else if (typeof reservation === 'string') {
+            const key = normalizeEmail(reservation);
+            for (const [rid, r] of this.#hourlyReservations) {
+                if (r.emailKey === key) { id = rid; break; }
+            }
+        }
+        if (!id) return false;
+        const record = this.#hourlyReservations.get(id);
+        if (!record) return false;
+        this.#hourlyReservations.delete(id);
+        const arr = this.#hourlyWindow.get(record.emailKey);
+        if (arr) {
+            const at = arr.indexOf(record.timestamp);
+            if (at >= 0) arr.splice(at, 1);
+        }
+        return true;
+    }
+
+    /** Settle one specific reservation (keeps it counting toward the cap). */
+    #settleHourlyReservationById(id) {
+        if (!id || !this.#hourlyReservations.has(id)) return false;
+        this.#hourlyReservations.delete(id);
+        return true;
+    }
+
+    /**
+     * Reserve an hourly-cap slot for a specific account chosen outside
+     * selectAccount() (e.g. a pinned session account). Returns the
+     * reservationId, or null when the hourly cap is already reached.
+     */
+    reserveHourlyReservation(accountOrEmail) {
+        const email = typeof accountOrEmail === 'string' ? accountOrEmail : accountOrEmail?.email;
+        if (!normalizeEmail(email)) return null;
+        const hourlyCap = finitePositive(config?.hourlyAccountCap);
+        if (hourlyCap > 0 && this.getHourlyRequestCount(email) >= hourlyCap) return null;
+        return this.#reserveHourly(email);
+    }
+
+    /**
+     * Settle a specific reservation after the request reached upstream
+     * (success, failure, or abort mid-flight): it keeps counting toward
+     * the hourly cap and can no longer be released.
+     */
+    settleHourlyReservation(reservation) {
+        const id = typeof reservation === 'string'
+            ? reservation
+            : (reservation?.reservationId || reservation?.id || null);
+        return this.#settleHourlyReservationById(id);
+    }
+
+    /**
+     * Runtime blocks on top of basic usability: verify-pause, hourly cap,
+     * and quota floors. Quota is evaluated for exactly `modelId` (weekly:
+     * that model's weekly window or an explicit weekly field); unknown
+     * quota never blocks. Returned set contains normalized emails.
+     */
     #computeRuntimeBlockedEmails(modelId = null) {
         const blocked = new Set();
-        const hourlyCap = Number(config?.hourlyAccountCap) || 0;
-        const quotaFloor = Math.max(0, Math.min(0.95, Number(config?.globalQuotaThreshold) || 0));
-        const weeklyFloor = Math.max(0, Math.min(0.95, Number(config?.weeklyQuotaThreshold) || 0));
+        const hourlyCap = finitePositive(config?.hourlyAccountCap);
+        const floor = quotaFloor(config?.globalQuotaThreshold);
+        const weeklyFloor = quotaFloor(config?.weeklyQuotaThreshold);
         const pauseOnVerify = config?.pauseOnVerifyReq !== false;
 
         const rawAvail = getAvailable(this.#accounts, modelId);
+        const keyOf = (acc) => normalizeEmail(acc.email);
 
         if (pauseOnVerify) {
             const hasUnflagged = rawAvail.some(a => !a.verifyUrl);
             if (hasUnflagged) {
                 for (const acc of rawAvail) {
-                    if (acc.verifyUrl) blocked.add(acc.email);
+                    if (acc.verifyUrl) blocked.add(keyOf(acc));
                 }
             }
         }
@@ -211,39 +394,35 @@ export class AccountManager {
         if (hourlyCap > 0) {
             for (const acc of rawAvail) {
                 if (this.getHourlyRequestCount(acc.email) >= hourlyCap) {
-                    blocked.add(acc.email);
+                    blocked.add(keyOf(acc));
                 }
             }
         }
 
-        if (quotaFloor > 0) {
-            const unblockedAvail = rawAvail.filter(a => !blocked.has(a.email));
-            const hasAboveFloor = unblockedAvail.some(a => {
-                const frac = this.#getQuotaFractionForModel(a, modelId);
-                return frac === null || frac > quotaFloor;
+        if (floor > 0) {
+            const unblocked = rawAvail.filter(a => !blocked.has(keyOf(a)));
+            const hasAboveFloor = unblocked.some(a => {
+                const frac = getModelQuotaFraction(a, modelId);
+                return frac === null || frac > floor;
             });
             if (hasAboveFloor) {
-                for (const acc of unblockedAvail) {
-                    const frac = this.#getQuotaFractionForModel(acc, modelId);
-                    if (frac !== null && frac <= quotaFloor) {
-                        blocked.add(acc.email);
-                    }
+                for (const acc of unblocked) {
+                    const frac = getModelQuotaFraction(acc, modelId);
+                    if (frac !== null && frac <= floor) blocked.add(keyOf(acc));
                 }
             }
         }
 
         if (weeklyFloor > 0) {
-            const unblockedAvail = rawAvail.filter(a => !blocked.has(a.email));
-            const hasAboveWeekly = unblockedAvail.some(a => {
-                const wFrac = this.#getWeeklyQuotaFraction(a);
+            const unblocked = rawAvail.filter(a => !blocked.has(keyOf(a)));
+            const hasAboveWeekly = unblocked.some(a => {
+                const wFrac = getWeeklyQuotaFraction(a, modelId);
                 return wFrac === null || wFrac > weeklyFloor;
             });
             if (hasAboveWeekly) {
-                for (const acc of unblockedAvail) {
-                    const wFrac = this.#getWeeklyQuotaFraction(acc);
-                    if (wFrac !== null && wFrac <= weeklyFloor) {
-                        blocked.add(acc.email);
-                    }
+                for (const acc of unblocked) {
+                    const wFrac = getWeeklyQuotaFraction(acc, modelId);
+                    if (wFrac !== null && wFrac <= weeklyFloor) blocked.add(keyOf(acc));
                 }
             }
         }
@@ -257,64 +436,44 @@ export class AccountManager {
             if (!locked) return [];
             const avail = getAvailable([locked], modelId);
             if (avail.length === 0) return [];
-            const hourlyCap = Number(config?.hourlyAccountCap) || 0;
+            const hourlyCap = finitePositive(config?.hourlyAccountCap);
             if (hourlyCap > 0 && this.getHourlyRequestCount(locked.email) >= hourlyCap) {
                 return [];
             }
             return avail;
         }
         const raw = getAvailable(this.#accounts, modelId);
-        const hourlyCap = Number(config?.hourlyAccountCap) || 0;
+        const hourlyCap = finitePositive(config?.hourlyAccountCap);
         if (hourlyCap <= 0) return raw;
         return raw.filter(acc => this.getHourlyRequestCount(acc.email) < hourlyCap);
     }
 
-    /**
-     * Get list of invalid accounts
-     * @returns {Array<Object>} Array of invalid account objects
-     */
     getInvalidAccounts() {
         return getInvalid(this.#accounts);
     }
 
-    /**
-     * Check if all enabled accounts are invalid (need user intervention).
-     * Unlike rate limits, invalid accounts won't self-recover — waiting is pointless.
-     * @returns {boolean} True if every enabled account is invalid
-     */
     isAllAccountsInvalid() {
         const enabled = this.#accounts.filter(a => a.enabled !== false);
         return enabled.length > 0 && enabled.every(a => a.isInvalid);
     }
 
-    /**
-     * Clear expired rate limits
-     * @returns {number} Number of rate limits cleared
-     */
     clearExpiredLimits() {
         const cleared = clearLimits(this.#accounts);
-        if (cleared > 0) {
-            this.saveToDisk();
-        }
+        if (cleared > 0) this.#saveQuietly('clearExpiredLimits');
         return cleared;
     }
 
-    /**
-     * Clear all rate limits to force a fresh check
-     * (Optimistic retry strategy)
-     * @returns {void}
-     */
     resetAllRateLimits() {
         resetLimits(this.#accounts);
     }
 
     /**
-     * Select an account using the configured strategy.
-     * This is the main method to use for account selection.
-     * @param {string} [modelId] - Model ID for the request
-     * @param {Object} [options] - Additional options
-     * @param {string} [options.sessionId] - Session ID for cache continuity
-     * @returns {{account: Object|null, waitMs: number}} Account to use and optional wait time
+     * Select an account using the configured strategy. The hourly cap is
+     * reserved immediately for the selected account; the returned
+     * reservationId can be released via releaseHourlyReservation() if the
+     * request is cancelled before reaching upstream. notifySuccess /
+     * notifyFailure / notifyRateLimit settle the reservation.
+     * @returns {{account: Object|null, waitMs: number, reservationId: string|null}}
      */
     selectAccount(modelId = null, options = {}) {
         if (!this.#strategy) {
@@ -322,100 +481,93 @@ export class AccountManager {
         }
 
         if (this.isSingleAccountLocked()) {
-            const idx = this.#currentIndex >= this.#accounts.length ? 0 : this.#currentIndex;
+            const idx = clampIndex(this.#currentIndex, this.#accounts.length);
             const locked = this.#accounts[idx] || null;
-            const hourlyCap = Number(config?.hourlyAccountCap) || 0;
+            const hourlyCap = finitePositive(config?.hourlyAccountCap);
             const capHit = locked && hourlyCap > 0 && this.getHourlyRequestCount(locked.email) >= hourlyCap;
             if (locked && !capHit && this.#strategy.isAccountUsable(locked, modelId)) {
                 locked.lastUsed = Date.now();
-                this.saveToDisk();
-                return { account: locked, waitMs: 0 };
+                this.#currentIndex = idx;
+                const reservationId = this.#reserveHourly(locked.email);
+                this.#saveQuietly('selectAccount(locked)');
+                return { account: locked, waitMs: 0, reservationId };
             }
-            return { account: null, waitMs: 0 };
+            return { account: null, waitMs: 0, reservationId: null };
         }
 
         const blockedEmails = this.#computeRuntimeBlockedEmails(modelId);
         this.#strategy.setRuntimeBlockedEmails?.(blockedEmails);
         try {
             const result = this.#strategy.selectAccount(this.#accounts, modelId, {
-                currentIndex: this.#currentIndex,
-                onSave: () => this.saveToDisk(),
+                currentIndex: clampIndex(this.#currentIndex, this.#accounts.length),
+                onSave: () => this.#saveQuietly('strategy select'),
                 ...options
             });
 
-            this.#currentIndex = result.index;
-            return { account: result.account, waitMs: result.waitMs || 0 };
+            this.#currentIndex = clampIndex(result.index, this.#accounts.length);
+            const reservationId = result.account ? this.#reserveHourly(result.account.email) : null;
+            return { account: result.account, waitMs: result.waitMs || 0, reservationId };
         } finally {
             this.#strategy.setRuntimeBlockedEmails?.(null);
         }
     }
 
-    /**
-     * Notify the strategy of a successful request
-     * @param {Object} account - The account that was used
-     * @param {string} modelId - The model ID that was used
-     */
-    notifySuccess(account, modelId) {
+    notifySuccess(account, modelId, reservationId = null) {
         if (this.#strategy) {
             this.#strategy.onSuccess(account, modelId);
         }
         if (account?.email) {
-            this.#recordHourlyRequest(account.email);
+            // Already counted at selection; only count here for legacy
+            // callers that notify without a preceding selectAccount().
+            const settled = reservationId
+                ? this.#settleHourlyReservationById(reservationId)
+                : this.#settleHourlyReservation(account.email);
+            if (!settled && !reservationId) {
+                this.#reserveHourly(account.email);
+                this.#settleHourlyReservation(account.email);
+            }
             resetFailures(this.#accounts, account.email);
         }
     }
 
-    /**
-     * Notify the strategy of a rate limit
-     * @param {Object} account - The account that was rate-limited
-     * @param {string} modelId - The model ID that was rate-limited
-     */
-    notifyRateLimit(account, modelId) {
+    notifyRateLimit(account, modelId, reservationId = null) {
         if (this.#strategy) {
             this.#strategy.onRateLimit(account, modelId);
         }
-    }
-
-    /**
-     * Notify the strategy of a failure
-     * @param {Object} account - The account that failed
-     * @param {string} modelId - The model ID that failed
-     */
-    notifyFailure(account, modelId) {
-        if (this.#strategy) {
-            this.#strategy.onFailure(account, modelId);
+        if (account?.email) {
+            if (reservationId) this.#settleHourlyReservationById(reservationId);
+            else this.#settleHourlyReservation(account.email);
         }
     }
 
-    /**
-     * Get the consecutive failure count for an account
-     * Used for progressive backoff calculation
-     * @param {string} email - Account email
-     * @returns {number} Number of consecutive failures
-     */
+    notifyFailure(account, modelId, reservationId = null) {
+        if (this.#strategy) {
+            this.#strategy.onFailure(account, modelId);
+        }
+        // The attempt was counted at selection time; settle so it cannot
+        // later be released as if it never reached upstream.
+        if (account?.email) {
+            if (reservationId) this.#settleHourlyReservationById(reservationId);
+            else this.#settleHourlyReservation(account.email);
+        }
+    }
+
     getConsecutiveFailures(email) {
         return getFailures(this.#accounts, email);
     }
 
-    /**
-     * Increment the consecutive failure count without marking as rate limited
-     * Used for quick retries to track failures while staying on same account
-     * @param {string} email - Account email
-     * @returns {number} New consecutive failure count
-     */
     incrementConsecutiveFailures(email) {
         return incrementFailures(this.#accounts, email);
     }
 
-    /**
-     * Get the current strategy name
-     * @returns {string} Strategy name
-     */
     getCurrentAccount() {
-        return this.#accounts[this.#currentIndex] || this.#accounts[0] || null;
+        if (this.#accounts.length === 0) return null;
+        this.#currentIndex = clampIndex(this.#currentIndex, this.#accounts.length);
+        return this.#accounts[this.#currentIndex] || null;
     }
 
     getCurrentIndex() {
+        this.#currentIndex = clampIndex(this.#currentIndex, this.#accounts.length);
         return this.#currentIndex;
     }
 
@@ -423,20 +575,10 @@ export class AccountManager {
         return this.#strategyName;
     }
 
-    /**
-     * Get the strategy display label
-     * @returns {string} Strategy display label
-     */
     getStrategyLabel() {
         return getStrategyLabel(this.#strategyName);
     }
 
-    /**
-     * Get the health tracker from the current strategy (if available)
-     * Used by handlers for consecutive failure tracking
-     * Only available when using hybrid strategy
-     * @returns {Object|null} Health tracker instance or null if not available
-     */
     getHealthTracker() {
         if (this.#strategy && typeof this.#strategy.getHealthTracker === 'function') {
             return this.#strategy.getHealthTracker();
@@ -445,165 +587,141 @@ export class AccountManager {
     }
 
     /**
-     * Mark an account as rate-limited
-     * @param {string} email - Email of the account to mark
-     * @param {number|null} resetMs - Time in ms until rate limit resets (optional)
-     * @param {string} [modelId] - Optional model ID to mark specific limit
+     * Mark an account rate-limited. With no modelId this applies an
+     * account-wide cooldown (see rate-limits.markRateLimited).
      */
     markRateLimited(email, resetMs = null, modelId = null) {
         markLimited(this.#accounts, email, resetMs, modelId);
-        this.saveToDisk();
+        this.#saveQuietly('markRateLimited');
     }
 
-    /**
-     * Mark an account as invalid (credentials need re-authentication)
-     * @param {string} email - Email of the account to mark
-     * @param {string} reason - Reason for marking as invalid
-     * @param {string|null} verifyUrl - Optional verification URL (for 403 VALIDATION_REQUIRED)
-     */
     markInvalid(email, reason = 'Unknown error', verifyUrl = null) {
         markAccountInvalid(this.#accounts, email, reason, verifyUrl);
-        this.saveToDisk();
+        // Return the (error-logging) save promise so async callers such as
+        // credentials.js can await persistence; sync callers may ignore it
+        // safely because #saveQuietly never rejects.
+        return this.#saveQuietly('markInvalid');
     }
 
-    /**
-     * Clear invalid status for an account (after user completes verification)
-     * @param {string} email - Email of the account to clear
-     */
     clearInvalid(email) {
         clearAccountInvalid(this.#accounts, email);
-        this.saveToDisk();
+        return this.#saveQuietly('clearInvalid');
     }
 
     /**
-     * Get the minimum wait time until any account becomes available
-     * @param {string} [modelId] - Optional model ID
-     * @returns {number} Wait time in milliseconds
+     * Minimum wait until some account recovers (cooldowns included).
+     * 0 means either an account is available now or waiting cannot help
+     * (all invalid/disabled) — distinguish via isAllRateLimited().
      */
     getMinWaitTimeMs(modelId = null) {
         return getMinWait(this.#accounts, modelId);
     }
 
-    /**
-     * Get rate limit info for a specific account and model
-     * @param {string} email - Email of the account
-     * @param {string} modelId - Model ID to check
-     * @returns {{isRateLimited: boolean, actualResetMs: number|null, waitMs: number}} Rate limit info
-     */
     getRateLimitInfo(email, modelId) {
         return getLimitInfo(this.#accounts, email, modelId);
     }
 
-    // ============================================================================
-    // Cooldown Methods (matches opencode-antigravity-auth)
-    // ============================================================================
-
-    /**
-     * Mark an account as cooling down for a specified duration
-     * Used for temporary backoff separate from rate limits
-     * @param {string} email - Email of the account
-     * @param {number} cooldownMs - Duration of cooldown in milliseconds
-     * @param {string} [reason] - Reason for the cooldown (use CooldownReason constants)
-     */
     markAccountCoolingDown(email, cooldownMs, reason = CooldownReason.RATE_LIMIT) {
         markCoolingDown(this.#accounts, email, cooldownMs, reason);
     }
 
-    /**
-     * Check if an account is currently cooling down
-     * @param {string} email - Email of the account
-     * @returns {boolean} True if account is cooling down
-     */
     isAccountCoolingDown(email) {
-        const account = this.#accounts.find(a => a.email === email);
+        const account = findAccountsByEmail(this.#accounts, email)[0];
         return account ? checkCoolingDown(account) : false;
     }
 
-    /**
-     * Clear the cooldown for an account
-     * @param {string} email - Email of the account
-     */
     clearAccountCooldown(email) {
-        const account = this.#accounts.find(a => a.email === email);
-        if (account) {
+        for (const account of findAccountsByEmail(this.#accounts, email)) {
             clearCooldown(account);
         }
     }
 
-    /**
-     * Get time remaining until cooldown expires for an account
-     * @param {string} email - Email of the account
-     * @returns {number} Milliseconds until cooldown expires, 0 if not cooling down
-     */
     getCooldownRemaining(email) {
-        const account = this.#accounts.find(a => a.email === email);
+        const account = findAccountsByEmail(this.#accounts, email)[0];
         return account ? getCooldownMs(account) : 0;
     }
 
-    /**
-     * Get OAuth token for an account
-     * @param {Object} account - Account object with email and credentials
-     * @returns {Promise<string>} OAuth access token
-     * @throws {Error} If token refresh fails
-     */
     async getTokenForAccount(account) {
         return fetchToken(
             account,
             this.#tokenCache,
             (email, reason) => this.markInvalid(email, reason),
+            // Propagate save failures to credentials.js (rotated refresh
+            // tokens must not be silently lost).
             () => this.saveToDisk()
         );
     }
 
-    /**
-     * Get project ID for an account
-     * @param {Object} account - Account object
-     * @param {string} token - OAuth access token
-     * @returns {Promise<string>} Project ID
-     */
     async getProjectForAccount(account, token) {
-        // Pass onSave callback to persist managedProjectId in refresh token
         return fetchProject(account, token, this.#projectCache, () => this.saveToDisk());
     }
 
-    /**
-     * Clear project cache for an account (useful on auth errors)
-     * @param {string|null} email - Email to clear cache for, or null to clear all
-     */
     clearProjectCache(email = null) {
-        clearProject(this.#projectCache, email);
+        this.#clearCacheForEmail(this.#projectCache, email, clearProject);
     }
 
-    /**
-     * Clear token cache for an account (useful on auth errors)
-     * @param {string|null} email - Email to clear cache for, or null to clear all
-     */
     clearTokenCache(email = null) {
-        clearToken(this.#tokenCache, email);
+        this.#clearCacheForEmail(this.#tokenCache, email, clearToken);
+    }
+
+    #clearCacheForEmail(cache, email, clearFn) {
+        if (!email) {
+            clearFn(cache, null);
+            return;
+        }
+        const key = normalizeEmail(email);
+        for (const cacheKey of [...cache.keys()]) {
+            if (normalizeEmail(cacheKey) === key) cache.delete(cacheKey);
+        }
     }
 
     /**
-     * Save current state to disk (async)
-     * @returns {Promise<void>}
+     * Save current state to disk. Rejects when the write fails — callers
+     * who need durability must await this and handle the error.
      */
     async saveToDisk() {
-        await saveAccounts(this.#configPath, this.#accounts, this.#settings, this.#currentIndex);
+        try {
+            const merged = await saveAccounts(this.#configPath, this.#accounts, this.#settings, this.getCurrentIndex());
+            // Adopt accounts another process added (three-way merge result)
+            // without replacing existing account objects that in-flight
+            // requests may still reference.
+            if (merged && Array.isArray(merged.accounts)) {
+                const known = new Set(this.#accounts.map(a => normalizeEmail(a.email)));
+                for (const acc of merged.accounts) {
+                    if (!known.has(normalizeEmail(acc.email))) this.#accounts.push(acc);
+                }
+                if (merged.settings && typeof merged.settings === 'object') {
+                    this.#settings = merged.settings;
+                }
+            }
+            return merged;
+        } catch (err) {
+            logger.error(`[AccountManager] Failed to save accounts to ${this.#configPath}: ${err.message}`);
+            throw err;
+        }
     }
 
     /**
-     * Get status object for logging/API
-     * @returns {{accounts: Array, settings: Object}} Status object with accounts and settings
+     * Fire-and-forget save for synchronous paths (selection, marking).
+     * Failures are logged as errors, never silently swallowed and never
+     * left as unhandled rejections.
      */
+    #saveQuietly(context) {
+        return this.saveToDisk().catch(err => {
+            logger.error(`[AccountManager] Save after ${context} failed; in-memory state may diverge from disk: ${err.message}`);
+        });
+    }
+
     getStatus() {
         const available = this.getAvailableAccounts();
         const invalid = this.getInvalidAccounts();
+        const now = Date.now();
 
-        // Count accounts that have any active model-specific rate limits
         const rateLimited = this.#accounts.filter(a => {
-            if (!a.modelRateLimits) return false;
-            return Object.values(a.modelRateLimits).some(
-                limit => limit.isRateLimited && limit.resetTime > Date.now()
+            const modelLimited = a.modelRateLimits && Object.values(a.modelRateLimits).some(
+                limit => limit.isRateLimited && Number(limit.resetTime) > now
             );
+            return modelLimited || getCooldownMs(a, now) > 0;
         });
 
         return {
@@ -615,37 +733,27 @@ export class AccountManager {
             accounts: this.#accounts.map(a => ({
                 email: a.email,
                 source: a.source,
-                enabled: a.enabled !== false,  // Default to true if undefined
+                enabled: a.enabled !== false,
                 projectId: a.projectId || null,
                 modelRateLimits: a.modelRateLimits || {},
+                coolingDownUntil: getCooldownMs(a, now) > 0 ? a.coolingDownUntil : null,
                 isInvalid: a.isInvalid || false,
                 invalidReason: a.invalidReason || null,
                 verifyUrl: a.verifyUrl || null,
                 lastUsed: a.lastUsed,
-                // Include quota threshold settings
                 quotaThreshold: a.quotaThreshold,
                 modelQuotaThresholds: a.modelQuotaThresholds || {}
             }))
         };
     }
 
-    /**
-     * Get settings
-     * @returns {Object} Current settings object
-     */
     getSettings() {
         return { ...this.#settings };
     }
 
-    /**
-     * Get strategy health data for the health inspector panel.
-     * Only returns tracker data when using the hybrid strategy.
-     * @returns {Object} Strategy health data
-     */
     getStrategyHealthData() {
         const strategyName = this.#strategyName;
 
-        // Only hybrid strategy has trackers
         if (!this.#strategy || typeof this.#strategy.getHealthTracker !== 'function') {
             return { strategy: strategyName, trackers: null };
         }
@@ -681,17 +789,11 @@ export class AccountManager {
         };
     }
 
-    /**
-     * Get all accounts (internal use for quota fetching)
-     * Returns the full account objects including credentials
-     * @returns {Array<Object>} Array of account objects
-     */
     getAllAccounts() {
         return this.#accounts;
     }
 }
 
-// Re-export CooldownReason for use by handlers
 export { CooldownReason };
 
 export default AccountManager;

@@ -1,5 +1,7 @@
-import { BaseStrategy } from './base-strategy.js';
+import { BaseStrategy, clampIndex } from './base-strategy.js';
 import { config as globalConfig } from '../../config.js';
+import { normalizeEmail } from '../rate-limits.js';
+import { getModelQuotaFraction } from './quota-utils.js';
 import { logger } from '../../utils/logger.js';
 
 /*
@@ -8,9 +10,14 @@ import { logger } from '../../utils/logger.js';
  * parallel subagent bursts can cycle through all consumer accounts in under a
  * minute from one IP. Rate-limited, invalid, or critically low (<20%) accounts
  * still fail over immediately.
+ *
+ * Quota is read for exactly the requested model; a model with no quota data
+ * is "unknown" and never triggers quota-based rotation (the request-count
+ * fallback applies instead). Step state is keyed by email+model so models
+ * sharing an account do not corrupt each other's baselines.
  */
 export class PipelinedStrategy extends BaseStrategy {
-    #stepStates = new Map();
+    #stepStates = new Map(); // `${email}\0${modelId}` -> state
     #cursor = 0;
     #stepThreshold = 0.05;
     #requestThreshold = 20;
@@ -25,34 +32,42 @@ export class PipelinedStrategy extends BaseStrategy {
      */
     constructor(config = {}) {
         super(config);
-        if (typeof config.stepThreshold === 'number' && config.stepThreshold > 0) {
-            this.#stepThreshold = config.stepThreshold;
+        if (typeof config.stepThreshold === 'number' && Number.isFinite(config.stepThreshold) && config.stepThreshold > 0) {
+            this.#stepThreshold = Math.min(1, config.stepThreshold);
         }
-        if (typeof config.requestThreshold === 'number' && config.requestThreshold > 0) {
-            this.#requestThreshold = config.requestThreshold;
+        if (typeof config.requestThreshold === 'number' && Number.isFinite(config.requestThreshold) && config.requestThreshold > 0) {
+            this.#requestThreshold = Math.floor(config.requestThreshold);
         }
-        if (typeof config.minStaySec === 'number' && config.minStaySec >= 0) {
+        if (typeof config.minStaySec === 'number' && Number.isFinite(config.minStaySec) && config.minStaySec >= 0) {
             this.#minStaySec = config.minStaySec;
         }
+    }
+
+    #stateKey(email, modelId) {
+        return `${normalizeEmail(email)}\0${typeof modelId === 'string' ? modelId : ''}`;
     }
 
     selectAccount(accounts, modelId, options = {}) {
         const { currentIndex = 0, onSave } = options;
 
-        if (accounts.length === 0) {
-            return { account: null, index: currentIndex, waitMs: 0 };
+        if (!accounts || accounts.length === 0) {
+            return { account: null, index: clampIndex(currentIndex, 0), waitMs: 0 };
         }
 
-        let idx = currentIndex >= accounts.length ? 0 : currentIndex;
+        let idx = clampIndex(currentIndex, accounts.length);
         let currentAccount = accounts[idx];
 
         const isCurrentUsable = this.isAccountUsable(currentAccount, modelId);
 
         let shouldRotate = false;
         if (isCurrentUsable) {
-            const floorBypass = Math.max(this.#lowQuotaBypass, (Number(globalConfig?.globalQuotaThreshold) || 0) + 0.05);
+            const globalFloor = Number(globalConfig?.globalQuotaThreshold);
+            const floorBypass = Math.max(
+                this.#lowQuotaBypass,
+                (Number.isFinite(globalFloor) && globalFloor > 0 ? globalFloor : 0) + 0.05
+            );
             const state = this.#getOrCreateState(currentAccount, modelId);
-            const currentFraction = this.#getQuotaFraction(currentAccount, modelId);
+            const currentFraction = getModelQuotaFraction(currentAccount, modelId);
             const elapsedMs = Date.now() - state.lastRotatedAt;
             const isLowQuota = currentFraction !== null && currentFraction < floorBypass;
             const staySatisfied = elapsedMs >= state.minStayMs || isLowQuota;
@@ -92,17 +107,31 @@ export class PipelinedStrategy extends BaseStrategy {
         return { account: null, index: idx, waitMs: 0 };
     }
 
-    onSuccess(account) {
+    onSuccess(account, modelId) {
         if (!account?.email) return;
-        const state = this.#stepStates.get(account.email);
-        if (state) {
-            state.requestCount++;
+        if (typeof modelId === 'string' && modelId) {
+            const state = this.#stepStates.get(this.#stateKey(account.email, modelId));
+            if (state) state.requestCount++;
+            return;
+        }
+        // Legacy callers without a model: count against every tracked
+        // model state for the account rather than dropping the signal.
+        const prefix = `${normalizeEmail(account.email)}\0`;
+        for (const [key, state] of this.#stepStates) {
+            if (key.startsWith(prefix)) state.requestCount++;
         }
     }
 
-    onRateLimit(account) {
+    onRateLimit(account, modelId) {
         if (!account?.email) return;
-        this.#stepStates.delete(account.email);
+        if (typeof modelId === 'string' && modelId) {
+            this.#stepStates.delete(this.#stateKey(account.email, modelId));
+            return;
+        }
+        const prefix = `${normalizeEmail(account.email)}\0`;
+        for (const key of [...this.#stepStates.keys()]) {
+            if (key.startsWith(prefix)) this.#stepStates.delete(key);
+        }
     }
 
     #computeJitteredStayMs() {
@@ -111,35 +140,31 @@ export class PipelinedStrategy extends BaseStrategy {
     }
 
     #getOrCreateState(account, modelId) {
-        let state = this.#stepStates.get(account.email);
+        const key = this.#stateKey(account.email, modelId);
+        let state = this.#stepStates.get(key);
         if (!state) {
             state = {
-                startFraction: this.#getQuotaFraction(account, modelId),
+                startFraction: getModelQuotaFraction(account, modelId),
                 requestCount: 0,
                 lastRotatedAt: Date.now(),
                 minStayMs: this.#computeJitteredStayMs()
             };
-            this.#stepStates.set(account.email, state);
+            this.#stepStates.set(key, state);
+        } else if (state.startFraction === null) {
+            // Quota telemetry arrived after the state was created; adopt
+            // it as the baseline instead of staying on request counting.
+            state.startFraction = getModelQuotaFraction(account, modelId);
         }
         return state;
     }
 
     #resetState(account, modelId) {
-        this.#stepStates.set(account.email, {
-            startFraction: this.#getQuotaFraction(account, modelId),
+        this.#stepStates.set(this.#stateKey(account.email, modelId), {
+            startFraction: getModelQuotaFraction(account, modelId),
             requestCount: 0,
             lastRotatedAt: Date.now(),
             minStayMs: this.#computeJitteredStayMs()
         });
-    }
-
-    #getQuotaFraction(account, modelId) {
-        const models = account.quota?.models || {};
-        const q = models[modelId] || models['gemini-3.8-flash-high'] || Object.values(models)[0];
-        if (q && typeof q.remainingFraction === 'number') {
-            return q.remainingFraction;
-        }
-        return null;
     }
 
     #pickNextUsable(accounts, fromIndex, modelId) {

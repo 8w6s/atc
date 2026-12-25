@@ -16,7 +16,7 @@ import {
 } from '../constants.js';
 import { generateJitter } from '../utils/helpers.js';
 import { logger } from '../utils/logger.js';
-import { parseRateLimitReason } from './rate-limit-parser.js';
+import { parseRateLimitReason, MAX_RESET_MS } from './rate-limit-parser.js';
 
 /**
  * Rate limit deduplication - prevents thundering herd on concurrent rate limits.
@@ -38,22 +38,46 @@ export function getDedupKey(email, model) {
 
 /**
  * Get rate limit backoff with deduplication and exponential backoff (matches opencode-antigravity-auth)
+ *
+ * Deduplication wiring: when the same account+model is rate-limited again
+ * inside RATE_LIMIT_DEDUP_WINDOW_MS, the result has `isDuplicate: true` and
+ * carries `code: 'RATE_LIMITED_DEDUP'` plus a ready-to-throw `message`
+ * containing that marker. Handlers that rotate accounts on quota errors can
+ * throw `new Error(result.message)` so their existing RATE_LIMITED_DEDUP
+ * check (don't count this attempt against the account-switch budget) fires;
+ * previously nothing ever produced that marker, so the check was dead code.
+ * The dedup window is anchored at the first hit (lastAt is not refreshed by
+ * duplicates) so a steady stream of 429s cannot extend it forever.
+ *
  * @param {string} email - Account email
  * @param {string} model - Model ID
  * @param {number|null} serverRetryAfterMs - Server-provided retry time
- * @returns {{attempt: number, delayMs: number, isDuplicate: boolean}} Backoff info
+ * @returns {{attempt: number, delayMs: number, isDuplicate: boolean, code: string|null, message: string|null}} Backoff info
  */
 export function getRateLimitBackoff(email, model, serverRetryAfterMs) {
     const now = Date.now();
     const stateKey = getDedupKey(email, model);
     const previous = rateLimitStateByAccountModel.get(stateKey);
 
+    const baseDelay = (typeof serverRetryAfterMs === 'number' &&
+        Number.isFinite(serverRetryAfterMs) && serverRetryAfterMs > 0)
+        ? Math.min(serverRetryAfterMs, MAX_RESET_MS)
+        : FIRST_RETRY_DELAY_MS;
+    const delayForAttempt = (attempt) => Math.min(
+        Math.max(baseDelay, Math.min(baseDelay * Math.pow(2, attempt - 1), 60000)),
+        MAX_RESET_MS
+    );
+
     // Check if within dedup window - return duplicate status
     if (previous && (now - previous.lastAt < RATE_LIMIT_DEDUP_WINDOW_MS)) {
-        const baseDelay = serverRetryAfterMs ?? FIRST_RETRY_DELAY_MS;
-        const backoffDelay = Math.min(baseDelay * Math.pow(2, previous.consecutive429 - 1), 60000);
         logger.debug(`[CloudCode] Rate limit on ${email}:${model} within dedup window, attempt=${previous.consecutive429}, isDuplicate=true`);
-        return { attempt: previous.consecutive429, delayMs: Math.max(baseDelay, backoffDelay), isDuplicate: true };
+        return {
+            attempt: previous.consecutive429,
+            delayMs: delayForAttempt(previous.consecutive429),
+            isDuplicate: true,
+            code: 'RATE_LIMITED_DEDUP',
+            message: `RATE_LIMITED_DEDUP: ${email}:${model} already rate-limited within dedup window`
+        };
     }
 
     // Determine attempt number - reset after RATE_LIMIT_STATE_RESET_MS of inactivity
@@ -61,15 +85,24 @@ export function getRateLimitBackoff(email, model, serverRetryAfterMs) {
         ? previous.consecutive429 + 1
         : 1;
 
-    // Update state
+    // Update state (refreshing Map order), pruning if it ever grows large
+    // between interval cleanups.
+    rateLimitStateByAccountModel.delete(stateKey);
     rateLimitStateByAccountModel.set(stateKey, { consecutive429: attempt, lastAt: now });
+    if (rateLimitStateByAccountModel.size > 1000) {
+        const cutoff = now - RATE_LIMIT_STATE_RESET_MS;
+        for (const [key, state] of rateLimitStateByAccountModel.entries()) {
+            if (state.lastAt < cutoff) rateLimitStateByAccountModel.delete(key);
+        }
+        while (rateLimitStateByAccountModel.size > 1000) {
+            const oldestKey = rateLimitStateByAccountModel.keys().next().value;
+            if (oldestKey === undefined) break;
+            rateLimitStateByAccountModel.delete(oldestKey);
+        }
+    }
 
-    // Calculate exponential backoff
-    const baseDelay = serverRetryAfterMs ?? FIRST_RETRY_DELAY_MS;
-    const backoffDelay = Math.min(baseDelay * Math.pow(2, attempt - 1), 60000);
-
-    logger.debug(`[CloudCode] Rate limit backoff for ${email}:${model}: attempt=${attempt}, delayMs=${Math.max(baseDelay, backoffDelay)}`);
-    return { attempt, delayMs: Math.max(baseDelay, backoffDelay), isDuplicate: false };
+    logger.debug(`[CloudCode] Rate limit backoff for ${email}:${model}: attempt=${attempt}, delayMs=${delayForAttempt(attempt)}`);
+    return { attempt, delayMs: delayForAttempt(attempt), isDuplicate: false, code: null, message: null };
 }
 
 /**
@@ -185,20 +218,26 @@ export function isModelCapacityExhausted(errorText) {
  * @param {string} errorText - Error message
  * @param {number|null} serverResetMs - Reset time from server
  * @param {number} consecutiveFailures - Number of consecutive failures
- * @returns {number} Backoff time in milliseconds
+ * @param {number} [status] - HTTP status code, for status-based classification
+ * @returns {number} Backoff time in milliseconds (never above MAX_RESET_MS)
  */
-export function calculateSmartBackoff(errorText, serverResetMs, consecutiveFailures = 0) {
-    // If server provides a reset time, use it (with minimum floor to prevent loops)
-    if (serverResetMs && serverResetMs > 0) {
-        return Math.max(serverResetMs, MIN_BACKOFF_MS);
+export function calculateSmartBackoff(errorText, serverResetMs, consecutiveFailures = 0, status = undefined) {
+    // If server provides a reset time, use it (with minimum floor to
+    // prevent loops and the same ceiling parseResetTime applies, so a
+    // bogus value cannot lock an account out for months).
+    if (typeof serverResetMs === 'number' && Number.isFinite(serverResetMs) && serverResetMs > 0) {
+        return Math.min(Math.max(serverResetMs, MIN_BACKOFF_MS), MAX_RESET_MS);
     }
 
-    const reason = parseRateLimitReason(errorText);
+    const failures = Number.isFinite(consecutiveFailures) && consecutiveFailures > 0
+        ? Math.floor(consecutiveFailures)
+        : 0;
+    const reason = parseRateLimitReason(errorText, status);
 
     switch (reason) {
         case 'QUOTA_EXHAUSTED':
             // Progressive backoff: [60s, 5m, 30m, 2h]
-            const tierIndex = Math.min(consecutiveFailures, QUOTA_EXHAUSTED_BACKOFF_TIERS_MS.length - 1);
+            const tierIndex = Math.min(failures, QUOTA_EXHAUSTED_BACKOFF_TIERS_MS.length - 1);
             return QUOTA_EXHAUSTED_BACKOFF_TIERS_MS[tierIndex];
         case 'RATE_LIMIT_EXCEEDED':
             return BACKOFF_BY_ERROR_TYPE.RATE_LIMIT_EXCEEDED;

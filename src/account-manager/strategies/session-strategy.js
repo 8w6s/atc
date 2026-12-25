@@ -1,4 +1,6 @@
-import { BaseStrategy } from './base-strategy.js';
+import { BaseStrategy, clampIndex } from './base-strategy.js';
+import { normalizeEmail } from '../rate-limits.js';
+import { getModelQuotaFraction } from './quota-utils.js';
 import { logger } from '../../utils/logger.js';
 
 const DEFAULT_SESSION_MIN_MS = 45 * 60 * 1000; // 45 minutes natural work block
@@ -27,10 +29,10 @@ export class SessionStrategy extends BaseStrategy {
         this.#targetDurationMs = Math.round(DEFAULT_SESSION_MIN_MS * (0.9 + Math.random() * 0.25));
     }
 
+    // Quota for exactly the requested model; unknown (null) never
+    // triggers an emergency handover.
     #getQuotaFraction(account, modelId) {
-        const models = account?.quota?.models || {};
-        const q = (modelId && models[modelId]) || models['gemini-3.8-flash-high'] || Object.values(models)[0];
-        return typeof q?.remainingFraction === 'number' ? q.remainingFraction : null;
+        return getModelQuotaFraction(account, modelId);
     }
 
     #pickHealthiestOther(accounts, excludeIndex, modelId) {
@@ -56,11 +58,11 @@ export class SessionStrategy extends BaseStrategy {
         }
 
         const now = Date.now();
-        let idx = currentIndex >= accounts.length ? 0 : currentIndex;
+        let idx = clampIndex(currentIndex, accounts.length);
         let current = accounts[idx];
 
-        if (!this.#boundEmail || this.#boundEmail !== current?.email) {
-            this.#boundEmail = current?.email || null;
+        if (!this.#boundEmail || this.#boundEmail !== normalizeEmail(current?.email)) {
+            this.#boundEmail = normalizeEmail(current?.email) || null;
             this.#sessionStartAt = now;
             this.#rollSessionDuration();
         }
@@ -71,7 +73,10 @@ export class SessionStrategy extends BaseStrategy {
         const idleGapMs = this.#lastRequestAt > 0 ? (now - this.#lastRequestAt) : 0;
         const sessionElapsedMs = now - this.#sessionStartAt;
 
-        const idleBreakMs = Math.max(0, Number(this.config?.idleBreakSec ?? 180)) * 1000 || DEFAULT_IDLE_HANDOVER_MS;
+        const idleBreakSecRaw = this.config?.idleBreakSec;
+        const idleBreakMs = (typeof idleBreakSecRaw === 'number' && Number.isFinite(idleBreakSecRaw) && idleBreakSecRaw >= 0)
+            ? idleBreakSecRaw * 1000
+            : DEFAULT_IDLE_HANDOVER_MS;
         const naturalBreakReady =
             sessionElapsedMs >= this.#targetDurationMs &&
             idleGapMs >= idleBreakMs;
@@ -83,7 +88,7 @@ export class SessionStrategy extends BaseStrategy {
                 logger.info(`[SessionStrategy] Handover (${reason}) -> ${candidate.account.email}`);
                 current = candidate.account;
                 idx = candidate.index;
-                this.#boundEmail = current.email;
+                this.#boundEmail = normalizeEmail(current.email);
                 this.#sessionStartAt = now;
                 this.#rollSessionDuration();
             }

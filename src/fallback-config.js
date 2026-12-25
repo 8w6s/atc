@@ -16,7 +16,11 @@ export { MODEL_FALLBACK_MAP };
  * @returns {string|null} Fallback model ID or null if no fallback exists
  */
 export function getFallbackModel(model) {
-    return MODEL_FALLBACK_MAP[model] || null;
+    // Object.hasOwn: inherited names like 'toString'/'constructor' are
+    // not fallbacks, and non-string keys simply miss.
+    if (typeof model !== 'string' || !Object.hasOwn(MODEL_FALLBACK_MAP, model)) return null;
+    const fallback = MODEL_FALLBACK_MAP[model];
+    return typeof fallback === 'string' && fallback ? fallback : null;
 }
 
 /**
@@ -25,5 +29,5 @@ export function getFallbackModel(model) {
  * @returns {boolean} True if fallback exists
  */
 export function hasFallback(model) {
-    return model in MODEL_FALLBACK_MAP;
+    return typeof model === 'string' && Object.hasOwn(MODEL_FALLBACK_MAP, model);
 }

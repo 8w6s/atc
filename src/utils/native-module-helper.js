@@ -4,7 +4,7 @@
  * incompatible after a Node.js version update.
  */
 
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { dirname, join } from 'path';
 import { existsSync } from 'fs';
 import { logger } from './logger.js';
@@ -38,6 +38,7 @@ export function extractModulePath(error) {
  * @returns {string|null} Path to the package root, or null if not found
  */
 export function findPackageRoot(nodeFilePath) {
+    if (!nodeFilePath || typeof nodeFilePath !== 'string') return null;
     // Walk up from the .node file to find package.json
     let dir = dirname(nodeFilePath);
     while (dir) {
@@ -64,11 +65,15 @@ export function rebuildModule(packagePath) {
     try {
         logger.info(`[NativeModule] Rebuilding native module at: ${packagePath}`);
 
-        // Run npm rebuild in the package directory
-        const output = execSync('npm rebuild', {
+        // Run npm rebuild in the package directory (no shell, so a path
+        // with spaces/shell metacharacters cannot inject commands).
+        const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+        const output = execFileSync(npmCmd, ['rebuild'], {
             cwd: packagePath,
             stdio: 'pipe', // Capture output instead of printing
-            timeout: 120000 // 2 minute timeout
+            timeout: 120000, // 2 minute timeout
+            windowsHide: true,
+            maxBuffer: 10 * 1024 * 1024
         });
 
         // Log rebuild output for debugging
@@ -127,6 +132,7 @@ export function attemptAutoRebuild(error) {
  * @param {Set} [visited] - Set of already-visited paths to prevent cycles
  */
 export function clearRequireCache(modulePath, cache, visited = new Set()) {
+    if (!modulePath || !cache || typeof cache !== 'object') return;
     if (visited.has(modulePath)) return;
     visited.add(modulePath);
 

@@ -35,7 +35,7 @@ export class RoundRobinStrategy extends BaseStrategy {
         }
 
         // Clamp cursor to valid range
-        if (this.#cursor >= accounts.length) {
+        if (!Number.isInteger(this.#cursor) || this.#cursor < 0 || this.#cursor >= accounts.length) {
             this.#cursor = 0;
         }
 

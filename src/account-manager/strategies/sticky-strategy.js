@@ -5,7 +5,7 @@
  * Best for prompt caching as it maintains cache continuity across requests.
  */
 
-import { BaseStrategy } from './base-strategy.js';
+import { BaseStrategy, clampIndex } from './base-strategy.js';
 import { logger } from '../../utils/logger.js';
 import { formatDuration } from '../../utils/helpers.js';
 import { MAX_WAIT_BEFORE_ERROR_MS } from '../../constants.js';
@@ -39,7 +39,7 @@ export class StickyStrategy extends BaseStrategy {
         }
 
         // Clamp index to valid range
-        let index = currentIndex >= accounts.length ? 0 : currentIndex;
+        let index = clampIndex(currentIndex, accounts.length);
         const currentAccount = accounts[index];
 
         // Check if current account is usable
@@ -124,6 +124,9 @@ export class StickyStrategy extends BaseStrategy {
             if (limit.isRateLimited && limit.resetTime) {
                 waitMs = limit.resetTime - Date.now();
             }
+        }
+        if (typeof account.coolingDownUntil === 'number' && Number.isFinite(account.coolingDownUntil)) {
+            waitMs = Math.max(waitMs, account.coolingDownUntil - Date.now());
         }
 
         // Wait if within threshold

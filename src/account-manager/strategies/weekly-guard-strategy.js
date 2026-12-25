@@ -1,4 +1,6 @@
-import { BaseStrategy } from './base-strategy.js';
+import { BaseStrategy, clampIndex } from './base-strategy.js';
+import { normalizeEmail } from '../rate-limits.js';
+import { getModelQuotaFraction, getWeeklyQuotaFraction } from './quota-utils.js';
 import { logger } from '../../utils/logger.js';
 
 const MIN_STAY_WEEKLY_MS = 15 * 60 * 1000;
@@ -20,26 +22,15 @@ export class WeeklyGuardStrategy extends BaseStrategy {
         super(config);
     }
 
-    #getWeeklyFraction(account) {
-        const models = account?.quota?.models;
-        if (!models || typeof models !== 'object') return null;
-        const now = Date.now();
-        let lowest = null;
-        for (const [mId, info] of Object.entries(models)) {
-            if (!info || typeof info.remainingFraction !== 'number') continue;
-            const resetMs = info.resetTime ? Math.max(0, new Date(info.resetTime).getTime() - now) : 0;
-            const isWeekly = resetMs > 24 * 3600 * 1000 || mId.toLowerCase().includes('argon') || mId.toLowerCase().includes('weekly');
-            if (isWeekly && (lowest === null || info.remainingFraction < lowest)) {
-                lowest = info.remainingFraction;
-            }
-        }
-        return lowest;
+    // Weekly fraction for exactly the requested model (or an explicit
+    // account weekly field); other models' weekly caps never substitute.
+    // Unknown (null) does not trigger a handover.
+    #getWeeklyFraction(account, modelId) {
+        return getWeeklyQuotaFraction(account, modelId);
     }
 
     #getFiveHourFraction(account, modelId) {
-        const models = account?.quota?.models || {};
-        const q = (modelId && models[modelId]) || models['gemini-3.8-flash-high'] || Object.values(models)[0];
-        return typeof q?.remainingFraction === 'number' ? q.remainingFraction : 0.5;
+        return getModelQuotaFraction(account, modelId) ?? 0.5;
     }
 
     #pickBestWeeklyCandidate(accounts, excludeIndex, modelId) {
@@ -49,7 +40,7 @@ export class WeeklyGuardStrategy extends BaseStrategy {
             if (i === excludeIndex) continue;
             const acc = accounts[i];
             if (!this.isAccountUsable(acc, modelId)) continue;
-            const weekly = this.#getWeeklyFraction(acc) ?? 0.8;
+            const weekly = this.#getWeeklyFraction(acc, modelId) ?? 0.8;
             const five = this.#getFiveHourFraction(acc, modelId);
             const score = weekly * 100 + five * 20;
             if (score > bestScore) {
@@ -67,17 +58,17 @@ export class WeeklyGuardStrategy extends BaseStrategy {
         }
 
         const now = Date.now();
-        let idx = currentIndex >= accounts.length ? 0 : currentIndex;
+        let idx = clampIndex(currentIndex, accounts.length);
         let current = accounts[idx];
 
-        if (!this.#boundEmail || this.#boundEmail !== current?.email) {
-            this.#boundEmail = current?.email || null;
+        if (!this.#boundEmail || this.#boundEmail !== normalizeEmail(current?.email)) {
+            this.#boundEmail = normalizeEmail(current?.email) || null;
             this.#boundSince = now;
-            this.#startWeeklyFrac = this.#getWeeklyFraction(current);
+            this.#startWeeklyFrac = this.#getWeeklyFraction(current, modelId);
         }
 
         const usable = this.isAccountUsable(current, modelId);
-        const curWeekly = this.#getWeeklyFraction(current);
+        const curWeekly = this.#getWeeklyFraction(current, modelId);
         const stayElapsed = now - this.#boundSince;
         const droppedWeekly = (this.#startWeeklyFrac !== null && curWeekly !== null)
             ? (this.#startWeeklyFrac - curWeekly)
@@ -89,12 +80,12 @@ export class WeeklyGuardStrategy extends BaseStrategy {
         if (!usable || belowReserve || stepReady) {
             const next = this.#pickBestWeeklyCandidate(accounts, idx, modelId);
             if (next) {
-                const nextWeekly = this.#getWeeklyFraction(next.account);
+                const nextWeekly = this.#getWeeklyFraction(next.account, modelId);
                 if (!usable || nextWeekly === null || curWeekly === null || nextWeekly > curWeekly) {
                     logger.info(`[WeeklyGuardStrategy] Handover -> ${next.account.email} (weekly=${nextWeekly !== null ? Math.round(nextWeekly * 100) + '%' : 'n/a'})`);
                     current = next.account;
                     idx = next.index;
-                    this.#boundEmail = current.email;
+                    this.#boundEmail = normalizeEmail(current.email);
                     this.#boundSince = now;
                     this.#startWeeklyFrac = nextWeekly;
                 }

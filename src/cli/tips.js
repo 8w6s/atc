@@ -96,22 +96,36 @@ export const SAFETY_TIPS = [
  * wall-clock timestamp so the existing 75ms dashboard render loop drives a
  * smooth, deterministic marquee with zero extra timers.
  */
+function positiveMod(n, m) {
+    return ((n % m) + m) % m;
+}
+
+function finiteOr(value, fallback) {
+    const n = typeof value === 'number' ? value : Number(value);
+    return Number.isFinite(n) ? n : fallback;
+}
+
 export function getTipTickerFrame(tips, nowMs, viewportCols, options = 0) {
-    if (!Array.isArray(tips) || tips.length === 0 || viewportCols <= 10) {
+    const cols = Math.floor(finiteOr(viewportCols, 0));
+    if (!Array.isArray(tips) || tips.length === 0 || cols <= 10) {
         return { index: 0, tip: null, visibleText: '' };
     }
-
-    const cycleOffset = typeof options === 'number' ? options : (options?.cycleOffset || 0);
-    const speedMode = typeof options === 'object' ? (options?.speed || 'normal') : 'normal';
+    // Negative/non-finite clock or offset values must still land on a real
+    // tip: sanitize, then use a positive modulo for every index computation.
+    const safeNowMs = finiteOr(nowMs, 0);
+    const rawOffset = typeof options === 'number' ? options : options?.cycleOffset;
+    const cycleOffset = Math.floor(finiteOr(rawOffset, 0));
+    const speedMode = (options && typeof options === 'object') ? (options.speed || 'normal') : 'normal';
+    const tipText = (tip) => tip?.ticker || tip?.summary || tip?.title || '';
 
     if (speedMode === 'static') {
         const slideMs = 7000;
-        const idx = (Math.floor(nowMs / slideMs) + cycleOffset) % tips.length;
+        const idx = positiveMod(Math.floor(safeNowMs / slideMs) + cycleOffset, tips.length);
         const tip = tips[idx];
-        const raw = tip.ticker || tip.summary || tip.title || '';
-        const truncated = raw.length > viewportCols
-            ? `${raw.slice(0, Math.max(0, viewportCols - 1))}…`
-            : raw.padEnd(viewportCols, ' ');
+        const raw = tipText(tip);
+        const truncated = raw.length > cols
+            ? `${raw.slice(0, Math.max(0, cols - 1))}…`
+            : raw.padEnd(cols, ' ');
         return { index: idx, tip, visibleText: truncated };
     }
 
@@ -120,8 +134,8 @@ export function getTipTickerFrame(tips, nowMs, viewportCols, options = 0) {
     const holdEndSteps = 10;   // pause at end before advancing
 
     const schedules = tips.map((tip) => {
-        const text = tip.ticker || tip.summary || tip.title || '';
-        const overflow = Math.max(0, text.length - viewportCols);
+        const text = tipText(tip);
+        const overflow = Math.max(0, text.length - cols);
         const totalSteps = overflow > 0
             ? (holdStartSteps + overflow + holdEndSteps)
             : 46; // ~6.9s static hold when text fits without scrolling
@@ -129,7 +143,7 @@ export function getTipTickerFrame(tips, nowMs, viewportCols, options = 0) {
     });
 
     const grandTotalSteps = schedules.reduce((acc, s) => acc + s.totalSteps, 0);
-    const globalStep = (Math.floor(nowMs / stepMs) + cycleOffset) % grandTotalSteps;
+    const globalStep = positiveMod(Math.floor(safeNowMs / stepMs) + cycleOffset, grandTotalSteps);
 
     let accSteps = 0;
     for (let i = 0; i < schedules.length; i++) {
@@ -146,11 +160,11 @@ export function getTipTickerFrame(tips, nowMs, viewportCols, options = 0) {
                     startChar = localStep - holdStartSteps;
                 }
             }
-            const slice = sched.text.slice(startChar, startChar + viewportCols);
+            const slice = sched.text.slice(startChar, startChar + cols);
             return {
                 index: i,
                 tip: sched.tip,
-                visibleText: slice.padEnd(viewportCols, ' ')
+                visibleText: slice.padEnd(cols, ' ')
             };
         }
         accSteps += sched.totalSteps;
@@ -160,6 +174,6 @@ export function getTipTickerFrame(tips, nowMs, viewportCols, options = 0) {
     return {
         index: 0,
         tip: fallback.tip,
-        visibleText: fallback.text.slice(0, viewportCols).padEnd(viewportCols, ' ')
+        visibleText: fallback.text.slice(0, cols).padEnd(cols, ' ')
     };
 }

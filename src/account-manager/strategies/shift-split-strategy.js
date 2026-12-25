@@ -1,4 +1,6 @@
-import { BaseStrategy } from './base-strategy.js';
+import { BaseStrategy, clampIndex } from './base-strategy.js';
+import { normalizeEmail } from '../rate-limits.js';
+import { getModelQuotaFraction } from './quota-utils.js';
 import { logger } from '../../utils/logger.js';
 
 /*
@@ -6,11 +8,15 @@ import { logger } from '../../utils/logger.js';
  * and 12:00-23:59 PM slot). At most two accounts receive traffic on any given
  * day with a single deterministic midday handover instead of back-and-forth
  * ping-pong switching.
+ *
+ * A slot whose account is deleted/disabled/invalidated mid-day is
+ * re-elected from the remaining usable accounts. Quota ranking uses
+ * exactly the requested model; unknown quota is neutral.
  */
 export class ShiftSplitStrategy extends BaseStrategy {
     #dayKey = '';
-    #amEmail = null;
-    #pmEmail = null;
+    #amEmail = null; // normalized
+    #pmEmail = null; // normalized
 
     constructor(config = {}) {
         super(config);
@@ -20,45 +26,61 @@ export class ShiftSplitStrategy extends BaseStrategy {
         return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
     }
 
-    #getQuotaFraction(account, modelId) {
-        const models = account?.quota?.models || {};
-        const q = (modelId && models[modelId]) || models['gemini-3.8-flash-high'] || Object.values(models)[0];
-        return typeof q?.remainingFraction === 'number' ? q.remainingFraction : 0.5;
+    #usableRanked(accounts, modelId) {
+        return accounts
+            .map((acc, index) => ({ acc, index, frac: getModelQuotaFraction(acc, modelId) ?? 0.5 }))
+            .filter(item => this.isAccountUsable(item.acc, modelId))
+            .sort((a, b) => (b.frac - a.frac) || (a.index - b.index));
     }
 
     #electShiftSlots(accounts, preferredIdx, modelId, nowDate) {
         this.#dayKey = this.#todayKey(nowDate);
-        const usable = accounts
-            .map((acc, index) => ({ acc, index, frac: this.#getQuotaFraction(acc, modelId) }))
-            .filter((item) => this.isAccountUsable(item.acc, modelId));
-
-        if (usable.length === 0) {
+        const ranked = this.#usableRanked(accounts, modelId);
+        if (ranked.length === 0) {
             this.#amEmail = null;
             this.#pmEmail = null;
             return;
         }
+        const preferred = ranked.find(u => u.index === preferredIdx);
+        const first = preferred || ranked[0];
+        const second = ranked.find(u => normalizeEmail(u.acc.email) !== normalizeEmail(first.acc.email)) || first;
+        this.#amEmail = normalizeEmail(first.acc.email);
+        this.#pmEmail = normalizeEmail(second.acc.email);
+    }
 
-        const preferred = usable.find((u) => u.index === preferredIdx);
-        const sorted = [...usable].sort((a, b) => b.frac - a.frac);
-        const first = preferred || sorted[0];
-        const second = sorted.find((u) => u.acc.email !== first.acc.email) || first;
+    #repairSlots(accounts, modelId) {
+        const byEmail = new Map(accounts.map(a => [normalizeEmail(a.email), a]));
+        const slotDead = (email) => {
+            if (!email) return true;
+            const acc = byEmail.get(email);
+            return !acc || acc.enabled === false || Boolean(acc.isInvalid);
+        };
+        if (!slotDead(this.#amEmail) && !slotDead(this.#pmEmail)) return;
+        if (slotDead(this.#amEmail) && slotDead(this.#pmEmail)) return; // full re-elect by caller
 
-        this.#amEmail = first.acc.email;
-        this.#pmEmail = second.acc.email;
+        const ranked = this.#usableRanked(accounts, modelId);
+        const taken = new Set([this.#amEmail, this.#pmEmail].filter(e => e && !slotDead(e)));
+        const replacement = ranked.find(u => !taken.has(normalizeEmail(u.acc.email)));
+        const replacementEmail = replacement ? normalizeEmail(replacement.acc.email) : null;
+        if (slotDead(this.#amEmail)) this.#amEmail = replacementEmail || this.#pmEmail;
+        else if (slotDead(this.#pmEmail)) this.#pmEmail = replacementEmail || this.#amEmail;
     }
 
     selectAccount(accounts, modelId, options = {}) {
         const { currentIndex = 0, onSave } = options;
-        if (accounts.length === 0) {
-            return { account: null, index: currentIndex, waitMs: 0 };
+        if (!accounts || accounts.length === 0) {
+            return { account: null, index: clampIndex(currentIndex, 0), waitMs: 0 };
         }
 
         const nowDate = new Date();
         const today = this.#todayKey(nowDate);
-        const idx = currentIndex >= accounts.length ? 0 : currentIndex;
+        const idx = clampIndex(currentIndex, accounts.length);
 
         if (this.#dayKey !== today || !this.#amEmail) {
             this.#electShiftSlots(accounts, idx, modelId, nowDate);
+        } else {
+            this.#repairSlots(accounts, modelId);
+            if (!this.#amEmail) this.#electShiftSlots(accounts, idx, modelId, nowDate);
         }
 
         const isAfternoon = nowDate.getHours() >= 12;
@@ -67,7 +89,7 @@ export class ShiftSplitStrategy extends BaseStrategy {
 
         const resolveSlot = (email) => {
             if (!email) return null;
-            const i = accounts.findIndex((a) => a.email === email);
+            const i = accounts.findIndex(a => normalizeEmail(a.email) === email);
             return i >= 0 ? { account: accounts[i], index: i } : null;
         };
 

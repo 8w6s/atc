@@ -13,17 +13,64 @@ import {
     getModelFamily,
     MODEL_VALIDATION_CACHE_TTL_MS
 } from '../constants.js';
+import crypto from 'crypto';
 import { logger } from '../utils/logger.js';
 import { throttledFetch } from '../utils/helpers.js';
 import { recordModels } from './model-registry.js';
 import { isAccountBanned, extractVerificationUrl } from './rate-limit-state.js';
 
-// Model validation cache
-const modelCache = {
-    validModels: new Set(),
-    lastFetched: 0,
-    fetchPromise: null  // Prevents concurrent fetches
-};
+// Model validation cache, keyed per account/project/token. Model
+// availability differs by account tier, so a single shared cache let one
+// account's model list validate (or reject) another account's requests,
+// and concurrent populates for different accounts shared one fetch.
+// Key: cacheKey -> { validModels, lastFetched, lastAttempt, fetchPromise }
+// Map insertion order doubles as LRU order.
+const modelCaches = new Map();
+const MAX_MODEL_CACHES = 200;
+// After a failed populate, don't refetch on every validation for a while;
+// validation fails open in the meantime.
+const FETCH_FAILURE_COOLDOWN_MS = 30 * 1000;
+
+/**
+ * Derive the cache key for an account. Prefers the explicit accountKey
+ * (email) callers already pass, then project, then a token fingerprint
+ * (never the raw token) so distinct accounts never share an entry even
+ * when callers omit accountKey.
+ */
+function modelCacheKey(token, projectId = null, accountKey = null) {
+    if (accountKey) {
+        return projectId ? `acct:${accountKey}:${projectId}` : `acct:${accountKey}`;
+    }
+    const fingerprint = token
+        ? crypto.createHash('sha256').update(String(token)).digest('hex').substring(0, 16)
+        : 'no-token';
+    return projectId ? `tok:${fingerprint}:${projectId}` : `tok:${fingerprint}`;
+}
+
+function getModelCacheEntry(key) {
+    let entry = modelCaches.get(key);
+    if (entry) {
+        // Refresh LRU position
+        modelCaches.delete(key);
+        modelCaches.set(key, entry);
+        return entry;
+    }
+    entry = { validModels: new Set(), lastFetched: 0, lastAttempt: 0, fetchPromise: null };
+    modelCaches.set(key, entry);
+    while (modelCaches.size > MAX_MODEL_CACHES) {
+        const oldestKey = modelCaches.keys().next().value;
+        if (oldestKey === undefined) break;
+        modelCaches.delete(oldestKey);
+    }
+    return entry;
+}
+
+/**
+ * Clear all per-account model validation caches (tests / explicit reset).
+ */
+export function clearModelCache() {
+    modelCaches.clear();
+}
 
 /**
  * Check if a model is supported (Claude or Gemini, by name or backend provider)
@@ -70,21 +117,23 @@ function isDisabledPlaceholder(modelId) {
  * @param {string} token - OAuth access token
  * @returns {Promise<{object: string, data: Array<{id: string, object: string, created: number, owned_by: string, description: string}>}>} List of available models
  */
-export async function listModels(token, projectId = null, accountKey = null) {
-    const data = await fetchAvailableModels(token, projectId, accountKey);
-    if (!data || !data.models) {
+export async function listModels(token, projectId = null, accountKey = null, options = null) {
+    const data = await fetchAvailableModels(token, projectId, accountKey, options);
+    if (!data || !data.models || typeof data.models !== 'object') {
         return { object: 'list', data: [] };
     }
 
     recordModels(data);
     const supportedEntries = Object.entries(data.models).filter(([modelId]) => isSupportedModel(modelId));
 
-    // Warm the model validation cache with every supported id, unfiltered -
-    // isValidModel() (the actual request-time gate) must keep accepting an
-    // id a client already has configured even if it's hidden from the
-    // listing below.
-    modelCache.validModels = new Set(supportedEntries.map(([modelId]) => modelId));
-    modelCache.lastFetched = Date.now();
+    // Warm this account's model validation cache with every supported id,
+    // unfiltered - isValidModel() (the actual request-time gate) must keep
+    // accepting an id a client already has configured even if it's hidden
+    // from the listing below.
+    const entry = getModelCacheEntry(modelCacheKey(token, projectId, accountKey));
+    entry.validModels = new Set(supportedEntries.map(([modelId]) => modelId));
+    entry.lastFetched = Date.now();
+    entry.lastAttempt = entry.lastFetched;
 
     const modelList = supportedEntries
         .filter(([modelId]) => !isOldGemini(modelId) && !isDisabledPlaceholder(modelId))
@@ -93,7 +142,7 @@ export async function listModels(token, projectId = null, accountKey = null) {
             object: 'model',
             created: Math.floor(Date.now() / 1000),
             owned_by: 'anthropic',
-            description: modelData.displayName || modelId
+            description: modelData?.displayName || modelId
         }));
 
     return {
@@ -110,7 +159,8 @@ export async function listModels(token, projectId = null, accountKey = null) {
  * @param {string} [projectId] - Optional project ID for accurate quota info
  * @returns {Promise<Object>} Raw response from fetchAvailableModels API
  */
-export async function fetchAvailableModels(token, projectId = null, accountKey = null) {
+export async function fetchAvailableModels(token, projectId = null, accountKey = null, options = null) {
+    const fetchImpl = options?.fetchImpl || throttledFetch;
     const headers = {
         ...ANTIGRAVITY_HEADERS,
         'Authorization': `Bearer ${token}`
@@ -122,7 +172,7 @@ export async function fetchAvailableModels(token, projectId = null, accountKey =
     for (const endpoint of ANTIGRAVITY_ENDPOINT_FALLBACKS) {
         try {
             const url = `${endpoint}/v1internal:fetchAvailableModels`;
-            const response = await throttledFetch(url, {
+            const response = await fetchImpl(url, {
                 method: 'POST',
                 headers,
                 body: JSON.stringify(body),
@@ -170,9 +220,9 @@ export async function fetchAvailableModels(token, projectId = null, accountKey =
  * @param {string|null} [accountKey] - Optional account identifier for socket isolation
  * @returns {Promise<Object>} Map of modelId -> { remainingFraction, resetTime }
  */
-export async function getModelQuotas(token, projectId = null, accountKey = null) {
-    const data = await fetchAvailableModels(token, projectId, accountKey);
-    if (!data || !data.models) return {};
+export async function getModelQuotas(token, projectId = null, accountKey = null, options = null) {
+    const data = await fetchAvailableModels(token, projectId, accountKey, options);
+    if (!data || !data.models || typeof data.models !== 'object') return {};
     recordModels(data);
 
     const quotas = {};
@@ -180,7 +230,7 @@ export async function getModelQuotas(token, projectId = null, accountKey = null)
         // Only include Claude and Gemini models
         if (!isSupportedModel(modelId)) continue;
 
-        if (modelData.quotaInfo) {
+        if (modelData?.quotaInfo) {
             quotas[modelId] = {
                 // When remainingFraction is missing but resetTime is present, quota is exhausted (0%)
                 remainingFraction: modelData.quotaInfo.remainingFraction ?? (modelData.quotaInfo.resetTime ? 0 : null),
@@ -198,7 +248,7 @@ export async function getModelQuotas(token, projectId = null, accountKey = null)
  * @returns {'free' | 'pro' | 'ultra' | 'unknown'} The subscription tier
  */
 export function parseTierId(tierId) {
-    if (!tierId) return 'unknown';
+    if (!tierId || typeof tierId !== 'string') return 'unknown';
     const lower = tierId.toLowerCase();
 
     // Google AI Plans hierarchy: free < plus < pro < ultra
@@ -222,9 +272,18 @@ export function parseTierId(tierId) {
  * Calls loadCodeAssist API to discover project ID and subscription tier
  *
  * @param {string} token - OAuth access token
- * @returns {Promise<{tier: string, projectId: string|null}>} Subscription tier (free/pro/ultra) and project ID
+ * @param {string|null} [accountKey] - Optional account identifier for socket isolation
+ * @param {Object} [options]
+ * @param {Function} [options.fetchImpl] - Fetch implementation override (tests)
+ * @returns {Promise<{tier: string, projectId: string|null}>} Subscription tier
+ *   (free/plus/pro/ultra) and project ID. When every endpoint fails (network
+ *   error, 5xx, ...) the tier is 'unknown', NOT 'free': callers persist the
+ *   result, and a transient failure must not downgrade a paid account to
+ *   free. 'unknown' also reads as "not detected" to existing callers, so
+ *   they re-detect instead of trusting a cached downgrade.
  */
-export async function getSubscriptionTier(token, accountKey = null) {
+export async function getSubscriptionTier(token, accountKey = null, options = null) {
+    const fetchImpl = options?.fetchImpl || throttledFetch;
     const headers = {
         ...LOAD_CODE_ASSIST_HEADERS,
         'Authorization': `Bearer ${token}`
@@ -233,7 +292,7 @@ export async function getSubscriptionTier(token, accountKey = null) {
     for (const endpoint of LOAD_CODE_ASSIST_ENDPOINTS) {
         try {
             const url = `${endpoint}/v1internal:loadCodeAssist`;
-            const response = await throttledFetch(url, {
+            const response = await fetchImpl(url, {
                 method: 'POST',
                 headers,
                 body: JSON.stringify({
@@ -261,7 +320,7 @@ export async function getSubscriptionTier(token, accountKey = null) {
                 continue;
             }
 
-            const data = await response.json();
+            const data = (await response.json()) || {};
 
             // Debug: Log all tier-related fields from the response
             logger.debug(`[CloudCode] loadCodeAssist tier data: paidTier=${JSON.stringify(data.paidTier)}, currentTier=${JSON.stringify(data.currentTier)}, allowedTiers=${JSON.stringify(data.allowedTiers?.map(t => ({ id: t?.id, isDefault: t?.isDefault })))}`);
@@ -325,87 +384,128 @@ export async function getSubscriptionTier(token, accountKey = null) {
         }
     }
 
-    // Fallback: return default values if all endpoints fail
-    logger.warn('[CloudCode] Failed to detect subscription tier from all endpoints. Defaulting to free.');
-    return { tier: 'free', projectId: null };
+    // All endpoints failed: report 'unknown' so callers do not persist a
+    // bogus 'free' downgrade over a previously detected paid tier.
+    logger.warn('[CloudCode] Failed to detect subscription tier from all endpoints. Returning unknown.');
+    return { tier: 'unknown', projectId: null };
 }
 
 /**
- * Populate the model validation cache
+ * Populate one account's model validation cache. Concurrent populates for
+ * the same account share a single fetch; different accounts fetch (and
+ * cache) independently, so one account's result never serves another.
  * @param {string} token - OAuth access token
  * @param {string} [projectId] - Optional project ID
- * @returns {Promise<void>}
+ * @param {string|null} [accountKey] - Optional account identifier
+ * @param {Object} [options]
+ * @returns {Promise<Object>} The account's cache entry
  */
-async function populateModelCache(token, projectId = null, accountKey = null) {
+async function populateModelCache(token, projectId = null, accountKey = null, options = null) {
+    const entry = getModelCacheEntry(modelCacheKey(token, projectId, accountKey));
     const now = Date.now();
 
     // Check if cache is fresh
-    if (modelCache.validModels.size > 0 && (now - modelCache.lastFetched) < MODEL_VALIDATION_CACHE_TTL_MS) {
-        return;
+    if (entry.validModels.size > 0 && (now - entry.lastFetched) < MODEL_VALIDATION_CACHE_TTL_MS) {
+        return entry;
     }
 
-    // If already fetching, wait for it
-    if (modelCache.fetchPromise) {
-        await modelCache.fetchPromise;
-        return;
+    // If already fetching for this account, wait for it
+    if (entry.fetchPromise) {
+        await entry.fetchPromise;
+        return entry;
     }
 
-    // Start fetch
-    modelCache.fetchPromise = (async () => {
+    // A recent failed attempt: fail open without hammering upstream
+    if (entry.validModels.size === 0 && entry.lastAttempt &&
+        (now - entry.lastAttempt) < FETCH_FAILURE_COOLDOWN_MS) {
+        return entry;
+    }
+
+    entry.lastAttempt = now;
+    const fetchPromise = (async () => {
         try {
-            const data = await fetchAvailableModels(token, projectId, accountKey);
-            if (data && data.models) {
+            const data = await fetchAvailableModels(token, projectId, accountKey, options);
+            if (data && data.models && typeof data.models === 'object') {
                 recordModels(data);
                 const validIds = Object.keys(data.models).filter(modelId => isSupportedModel(modelId));
-                modelCache.validModels = new Set(validIds);
-                modelCache.lastFetched = Date.now();
+                entry.validModels = new Set(validIds);
+                entry.lastFetched = Date.now();
                 logger.debug(`[CloudCode] Model cache populated with ${validIds.length} models`);
             }
         } catch (error) {
             logger.warn(`[CloudCode] Failed to populate model cache: ${error.message}`);
             // Don't throw - validation should degrade gracefully
         } finally {
-            modelCache.fetchPromise = null;
+            if (entry.fetchPromise === fetchPromise) {
+                entry.fetchPromise = null;
+            }
         }
     })();
+    entry.fetchPromise = fetchPromise;
 
-    await modelCache.fetchPromise;
+    await fetchPromise;
+    return entry;
 }
 
 /**
- * Check if a model ID is valid (exists in the available models list)
- * Uses a cached model list with TTL-based refresh
- * @param {string} modelId - Model ID to validate
- * @param {string} token - OAuth access token for cache population
- * @param {string} [projectId] - Optional project ID
- * @returns {Promise<boolean>} True if model is valid
+ * Seed per-account validation caches from persisted account quota data, so
+ * validation works before the first live fetch. Each account seeds only
+ * its own entry; accounts without an email cannot be keyed and are skipped.
+ * A seed never overwrites a fresher live entry, and its freshness is the
+ * quota check time, so stale seeds expire via the normal TTL.
+ * @param {Array<Object>} accounts
  */
 export function seedModelCacheFromAccounts(accounts = []) {
-    if (!Array.isArray(accounts) || modelCache.validModels.size > 0) return;
-    const ids = new Set();
+    if (!Array.isArray(accounts)) return;
     for (const acc of accounts) {
         const models = acc?.quota?.models;
-        if (!models || typeof models !== 'object') continue;
-        for (const modelId of Object.keys(models)) {
-            if (isSupportedModel(modelId)) {
-                ids.add(modelId);
-            }
+        if (!acc?.email || !models || typeof models !== 'object') continue;
+        const ids = new Set(
+            Object.keys(models).filter(modelId => isSupportedModel(modelId))
+        );
+        // Quota maps can be partial; require a plausible full list before
+        // letting it reject model ids.
+        if (ids.size < 3) continue;
+
+        const parsedChecked = typeof acc.quota?.lastChecked === 'number'
+            ? acc.quota.lastChecked
+            : Date.parse(acc.quota?.lastChecked || '');
+        const lastChecked = Number.isFinite(parsedChecked) && parsedChecked > 0
+            ? parsedChecked
+            : Date.now();
+        const projectId = acc.subscription?.projectId || acc.projectId || null;
+        const keys = [modelCacheKey(null, null, acc.email)];
+        if (projectId) keys.push(modelCacheKey(null, projectId, acc.email));
+
+        for (const key of keys) {
+            const entry = getModelCacheEntry(key);
+            if (entry.validModels.size > 0 && entry.lastFetched >= lastChecked) continue;
+            entry.validModels = new Set(ids);
+            entry.lastFetched = lastChecked;
         }
-    }
-    if (ids.size >= 3) {
-        modelCache.validModels = ids;
-        modelCache.lastFetched = Date.now();
     }
 }
 
-export async function isValidModel(modelId, token, projectId = null, accountKey = null) {
+/**
+ * Check if a model ID is valid for this account (exists in its available
+ * models list). Uses that account's cached list with TTL-based refresh.
+ * @param {string} modelId - Model ID to validate
+ * @param {string} token - OAuth access token for cache population
+ * @param {string} [projectId] - Optional project ID
+ * @param {string|null} [accountKey] - Optional account identifier
+ * @param {Object} [options]
+ * @param {Function} [options.fetchImpl] - Fetch implementation override (tests)
+ * @returns {Promise<boolean>} True if model is valid (fails open when the
+ *   account's model list cannot be fetched)
+ */
+export async function isValidModel(modelId, token, projectId = null, accountKey = null, options = null) {
+    if (!modelId || typeof modelId !== 'string') return false;
     try {
-        // Populate cache if needed
-        await populateModelCache(token, projectId, accountKey);
+        const entry = await populateModelCache(token, projectId, accountKey, options);
 
-        // If cache is populated, validate against it
-        if (modelCache.validModels.size > 0) {
-            return modelCache.validModels.has(modelId);
+        // If this account's cache is populated, validate against it
+        if (entry.validModels.size > 0) {
+            return entry.validModels.has(modelId);
         }
 
         // Cache empty (fetch failed) - fail open, let API validate

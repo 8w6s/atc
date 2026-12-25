@@ -9,12 +9,29 @@ function countStringTokens(text) {
     if (!text || typeof text !== 'string') return 0;
     let asciiChars = 0;
     let nonAsciiChars = 0;
-    for (let i = 0; i < text.length; i++) {
-        if (text.charCodeAt(i) < 128) asciiChars++;
+    // Iterate code points so astral characters count once, not per surrogate.
+    for (const ch of text) {
+        if (ch.codePointAt(0) < 128) asciiChars++;
         else nonAsciiChars++;
     }
     return Math.ceil(asciiChars / 3.7 + nonAsciiChars / 1.7);
 }
+
+function safeStringify(value) {
+    try {
+        return JSON.stringify(value) || '';
+    } catch {
+        return '';
+    }
+}
+
+// A typical screenshot/photo costs roughly 1k image tokens on Anthropic
+// models; a URL/file reference gives no size signal, so use that midpoint
+// instead of the 258 floor (which badly under-counts and delays compaction).
+const IMAGE_URL_TOKEN_ESTIMATE = 1024;
+// A URL/file document is usually a multi-page PDF; ~2k is a safer midpoint
+// than counting the JSON of its source descriptor.
+const DOCUMENT_URL_TOKEN_ESTIMATE = 2048;
 
 function countBlockTokens(block) {
     if (!block) return 0;
@@ -32,7 +49,7 @@ function countBlockTokens(block) {
             const nameToks = countStringTokens(block.name) + 6;
             const inputStr = typeof block.input === 'string'
                 ? block.input
-                : JSON.stringify(block.input || {});
+                : safeStringify(block.input || {});
             return nameToks + countStringTokens(inputStr);
         }
         case 'tool_result': {
@@ -45,20 +62,25 @@ function countBlockTokens(block) {
             return inner;
         }
         case 'image': {
-            const b64Len = block.source?.data?.length || 0;
-            if (b64Len === 0) return 258;
+            const b64Len = typeof block.source?.data === 'string' ? block.source.data.length : 0;
+            if (b64Len === 0) return IMAGE_URL_TOKEN_ESTIMATE;
             const approxBytes = (b64Len * 3) / 4;
             return Math.max(258, Math.min(2048, Math.ceil(approxBytes / 750)));
         }
         case 'document': {
-            const b64Len = block.source?.data?.length || 0;
+            const source = block.source || {};
+            if (source.type === 'text' && typeof source.data === 'string') {
+                return countStringTokens(source.data) + 16;
+            }
+            const b64Len = typeof source.data === 'string' ? source.data.length : 0;
             if (b64Len > 0) {
                 return Math.max(512, Math.ceil(((b64Len * 3) / 4) / 600));
             }
-            return countStringTokens(JSON.stringify(block.source || {})) + 16;
+            // url / file_id source: no size signal available offline.
+            return DOCUMENT_URL_TOKEN_ESTIMATE;
         }
         default:
-            return countStringTokens(JSON.stringify(block));
+            return countStringTokens(safeStringify(block));
     }
 }
 
@@ -82,7 +104,7 @@ export function estimateAnthropicInputTokens(body = {}) {
             total += countStringTokens(tool?.name);
             total += countStringTokens(tool?.description);
             if (tool?.input_schema) {
-                total += countStringTokens(JSON.stringify(tool.input_schema));
+                total += countStringTokens(safeStringify(tool.input_schema));
             }
         }
     }

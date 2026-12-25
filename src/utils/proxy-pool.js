@@ -5,18 +5,26 @@
  * multi-account Google Cloud Code rate limiting, IP correlation, and regional blocks.
  *
  * Supports:
- * - sticky-account: Consistently maps each account to a dedicated proxy IP (safest)
+ * - sticky-account: Rendezvous (highest-random-weight) hashing maps each
+ *   account to a dedicated proxy IP. Removing/cooling one proxy only moves
+ *   the accounts that were on that proxy — everyone else keeps their IP.
  * - round-robin: Cycles through healthy proxies sequentially
  * - random: Selects randomly among healthy proxies
  * - Automatic proxy health monitoring, cooldowns, and direct IP fallback
- * - HTTP CONNECT tunneling with TLS upgrade for upstream-transport
+ * - HTTP CONNECT tunneling (over TLS for https:// proxies, so
+ *   Proxy-Authorization is never sent in plaintext) with TLS upgrade
  */
 
-import http from 'http';
+import net from 'net';
 import tls from 'tls';
 import crypto from 'crypto';
 import { config } from '../config.js';
 import { logger } from './logger.js';
+import { isValidProxyUrl, redactProxyUrl } from './env-proxy.js';
+
+export { redactProxyUrl };
+
+const MAX_CONNECT_HEADER_BYTES = 64 * 1024;
 
 class ProxyPoolManager {
     constructor(options = {}) {
@@ -46,7 +54,11 @@ class ProxyPoolManager {
     parseProxy(proxyUrl) {
         try {
             const parsed = new URL(proxyUrl);
+            if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+                return null;
+            }
             const port = parsed.port ? parseInt(parsed.port, 10) : (parsed.protocol === 'https:' ? 443 : 80);
+            if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
             const auth = (parsed.username || parsed.password)
                 ? `${decodeURIComponent(parsed.username || '')}:${decodeURIComponent(parsed.password || '')}`
                 : null;
@@ -63,22 +75,24 @@ class ProxyPoolManager {
     }
 
     /**
-     * Get configured proxy list from memory or config
+     * Get configured proxy list from memory or config.
+     * Invalid entries are dropped here so selection never hands out a
+     * proxy that cannot even be parsed.
      * @returns {string[]} Array of normalized proxy URLs
      */
     getConfiguredProxies() {
-        if (Array.isArray(this.overrideProxies)) {
-            return this.overrideProxies
-                .map(p => String(p).trim())
-                .filter(p => p.startsWith('http://') || p.startsWith('https://'));
+        const source = Array.isArray(this.overrideProxies)
+            ? this.overrideProxies
+            : (Array.isArray(config?.proxyIpPool) ? config.proxyIpPool : []);
+        const seen = new Set();
+        const out = [];
+        for (const entry of source) {
+            const url = String(entry ?? '').trim();
+            if (!url || seen.has(url) || !isValidProxyUrl(url) || !this.parseProxy(url)) continue;
+            seen.add(url);
+            out.push(url);
         }
-        const pool = config?.proxyIpPool;
-        if (Array.isArray(pool) && pool.length > 0) {
-            return pool
-                .map(p => String(p).trim())
-                .filter(p => p.startsWith('http://') || p.startsWith('https://'));
-        }
-        return [];
+        return out;
     }
 
     /**
@@ -156,10 +170,24 @@ class ProxyPoolManager {
         if (healthy.length === 0) return null;
 
         if (strategy === 'sticky-account') {
+            // Rendezvous hashing: score each (account, proxy) pair and pick
+            // the highest. Unlike hash % N, shrinking the healthy set only
+            // remaps accounts whose winning proxy disappeared.
             const keyStr = String(accountKey || 'anonymous').toLowerCase();
-            const hash = crypto.createHash('sha256').update(keyStr).digest();
-            const index = hash.readUInt32BE(0) % healthy.length;
-            return healthy[index];
+            let best = healthy[0];
+            let bestScore = null;
+            for (const proxyUrl of healthy) {
+                const score = crypto.createHash('sha256')
+                    .update(keyStr)
+                    .update('\0')
+                    .update(proxyUrl)
+                    .digest('hex');
+                if (bestScore === null || score > bestScore) {
+                    bestScore = score;
+                    best = proxyUrl;
+                }
+            }
+            return best;
         }
 
         if (strategy === 'round-robin') {
@@ -204,21 +232,31 @@ class ProxyPoolManager {
             state.lastFailure = now;
             if (state.failures >= this.MAX_FAILURES_BEFORE_COOLDOWN) {
                 state.cooldownUntil = now + this.COOLDOWN_MS;
-                logger.warn(`[ProxyPool] Proxy ${proxyUrl} entered cooldown for ${this.COOLDOWN_MS / 1000}s (${error?.message || 'failures'})`);
+                logger.warn(`[ProxyPool] Proxy ${redactProxyUrl(proxyUrl)} entered cooldown for ${this.COOLDOWN_MS / 1000}s (${error?.message || 'failures'})`);
             }
         }
     }
 
     /**
-     * Establish an HTTP CONNECT tunnel to target host:port through the selected proxy,
-     * and upgrade the resulting socket to a secure TLS stream.
+     * Establish a CONNECT tunnel to targetHost:targetPort through the proxy,
+     * then upgrade the tunnel to TLS for the target.
+     *
+     * For https:// proxies the CONNECT itself runs inside TLS to the proxy,
+     * so Proxy-Authorization is never exposed in plaintext. A single
+     * deadline covers proxy connect + CONNECT + target TLS handshake, and
+     * any bytes the proxy already sent past the CONNECT headers (`head`,
+     * e.g. the start of the TLS ServerHello) are pushed back onto the
+     * socket before the TLS upgrade instead of being dropped.
      *
      * @param {Object} options
-     * @param {string} options.proxyUrl - Proxy URL (http://user:pass@host:port)
-     * @param {string} options.targetHost - Upstream host (e.g. daily-cloudcode-pa.googleapis.com)
-     * @param {number} [options.targetPort=443] - Upstream port
-     * @param {number} [options.timeoutMs=10000] - Connection timeout
-     * @param {string[]} [options.alpnProtocols=['http/1.1']] - ALPN protocols
+     * @param {string} options.proxyUrl - Proxy URL (http(s)://user:pass@host:port)
+     * @param {string} options.targetHost - Upstream host
+     * @param {number} [options.targetPort=443]
+     * @param {number} [options.timeoutMs=10000] - Overall deadline
+     * @param {string[]} [options.alpnProtocols=['http/1.1']]
+     * @param {string} [options.servername] - TLS SNI for the target (defaults to targetHost)
+     * @param {Object} [options.proxyTlsOptions] - Extra tls.connect options for https proxies (e.g. ca)
+     * @param {Object} [options.targetTlsOptions] - Extra tls.connect options for the target (e.g. ca)
      * @returns {Promise<tls.TLSSocket>}
      */
     createProxiedTLSSocket({
@@ -226,63 +264,138 @@ class ProxyPoolManager {
         targetHost,
         targetPort = 443,
         timeoutMs = 10000,
-        alpnProtocols = ['http/1.1']
-    }) {
+        alpnProtocols = ['http/1.1'],
+        servername = null,
+        proxyTlsOptions = null,
+        targetTlsOptions = null
+    } = {}) {
         return new Promise((resolve, reject) => {
-            const parsed = new URL(proxyUrl);
+            let parsed;
+            try {
+                parsed = new URL(proxyUrl);
+            } catch {
+                reject(new Error('Invalid proxy URL'));
+                return;
+            }
+            if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+                reject(new Error(`Unsupported proxy protocol: ${parsed.protocol}`));
+                return;
+            }
+            if (!targetHost || /[\s\r\n]/.test(String(targetHost))) {
+                reject(new Error('Invalid proxy target host'));
+                return;
+            }
             const proxyPort = parsed.port ? parseInt(parsed.port, 10) : (parsed.protocol === 'https:' ? 443 : 80);
+            const port = Number(targetPort) || 443;
+            const deadlineMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 10000;
+            const authority = net.isIPv6(targetHost) ? `[${targetHost}]:${port}` : `${targetHost}:${port}`;
 
-            const connectHeaders = {
-                Host: `${targetHost}:${targetPort}`
-            };
+            let settled = false;
+            let transportSocket = null;
+            let tlsSocket = null;
 
-            if (parsed.username || parsed.password) {
-                const creds = `${decodeURIComponent(parsed.username || '')}:${decodeURIComponent(parsed.password || '')}`;
-                connectHeaders['Proxy-Authorization'] = `Basic ${Buffer.from(creds).toString('base64')}`;
+            const timer = setTimeout(() => {
+                fail(new Error(`Proxy CONNECT timeout after ${deadlineMs}ms`));
+            }, deadlineMs);
+            if (typeof timer.unref === 'function') timer.unref();
+
+            function cleanupSockets() {
+                try { tlsSocket?.destroy(); } catch { /* already gone */ }
+                try { transportSocket?.destroy(); } catch { /* already gone */ }
+            }
+            function fail(err) {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                cleanupSockets();
+                reject(err instanceof Error ? err : new Error(String(err)));
+            }
+            function succeed(socket) {
+                if (settled) {
+                    try { socket.destroy(); } catch { /* already gone */ }
+                    return;
+                }
+                settled = true;
+                clearTimeout(timer);
+                resolve(socket);
             }
 
-            const req = http.request({
-                host: parsed.hostname,
-                port: proxyPort,
-                method: 'CONNECT',
-                path: `${targetHost}:${targetPort}`,
-                headers: connectHeaders,
-                timeout: timeoutMs
-            });
-
-            req.on('connect', (res, rawSocket) => {
-                if (res.statusCode !== 200) {
-                    rawSocket.destroy();
-                    const err = new Error(`Proxy CONNECT rejected with HTTP ${res.statusCode} ${res.statusMessage || ''}`);
-                    return reject(err);
+            const onTransportReady = () => {
+                if (settled) return;
+                const headers = [
+                    `CONNECT ${authority} HTTP/1.1`,
+                    `Host: ${authority}`,
+                    'Proxy-Connection: keep-alive'
+                ];
+                if (parsed.username || parsed.password) {
+                    let creds;
+                    try {
+                        creds = `${decodeURIComponent(parsed.username || '')}:${decodeURIComponent(parsed.password || '')}`;
+                    } catch {
+                        fail(new Error('Invalid proxy credentials encoding'));
+                        return;
+                    }
+                    headers.push(`Proxy-Authorization: Basic ${Buffer.from(creds).toString('base64')}`);
                 }
+                headers.push('', '');
 
-                // Upgrade raw tunnel socket to secure TLS
-                const tlsSocket = tls.connect({
-                    socket: rawSocket,
-                    servername: targetHost,
-                    ALPNProtocols: alpnProtocols
+                let buffer = Buffer.alloc(0);
+                const onData = (chunk) => {
+                    buffer = Buffer.concat([buffer, chunk]);
+                    const headerEnd = buffer.indexOf('\r\n\r\n');
+                    if (headerEnd === -1) {
+                        if (buffer.length > MAX_CONNECT_HEADER_BYTES) {
+                            fail(new Error('Proxy CONNECT response headers too large'));
+                        }
+                        return;
+                    }
+                    transportSocket.removeListener('data', onData);
+                    const head = buffer.subarray(headerEnd + 4);
+                    const statusLine = buffer.subarray(0, headerEnd).toString('latin1').split('\r\n')[0] || '';
+                    const statusMatch = statusLine.match(/^HTTP\/\d+(?:\.\d+)?\s+(\d{3})\b/);
+                    const statusCode = statusMatch ? Number(statusMatch[1]) : 0;
+                    if (statusCode !== 200) {
+                        fail(new Error(`Proxy CONNECT rejected with HTTP ${statusCode || 'unknown'}`));
+                        return;
+                    }
+                    // Bytes past the headers belong to the tunneled stream
+                    // (start of the target's TLS ServerHello) — put them back.
+                    if (head.length > 0) transportSocket.unshift(head);
+
+                    const sni = (servername && !net.isIP(servername))
+                        ? servername
+                        : (net.isIP(targetHost) ? undefined : targetHost);
+                    tlsSocket = tls.connect({
+                        ...(targetTlsOptions || {}),
+                        socket: transportSocket,
+                        servername: sni,
+                        ALPNProtocols: alpnProtocols
+                    });
+                    tlsSocket.once('error', fail);
+                    tlsSocket.once('secureConnect', () => succeed(tlsSocket));
+                };
+                transportSocket.on('data', onData);
+                transportSocket.write(headers.join('\r\n'));
+            };
+
+            if (parsed.protocol === 'https:') {
+                // TLS to the proxy first; CONNECT (and its credentials)
+                // only ever travel inside that encrypted channel.
+                transportSocket = tls.connect({
+                    ...(proxyTlsOptions || {}),
+                    host: parsed.hostname,
+                    port: proxyPort,
+                    servername: net.isIP(parsed.hostname) ? undefined : parsed.hostname
                 });
-
-                tlsSocket.on('error', (err) => {
-                    rawSocket.destroy();
-                    reject(err);
-                });
-
-                tlsSocket.on('secureConnect', () => {
-                    resolve(tlsSocket);
-                });
+                transportSocket.once('secureConnect', onTransportReady);
+            } else {
+                transportSocket = net.connect({ host: parsed.hostname, port: proxyPort });
+                transportSocket.once('connect', onTransportReady);
+            }
+            transportSocket.once('error', fail);
+            transportSocket.once('close', () => {
+                if (!settled) fail(new Error('Proxy connection closed before CONNECT completed'));
             });
-
-            req.on('timeout', () => {
-                req.destroy(new Error(`Proxy CONNECT timeout after ${timeoutMs}ms`));
-            });
-
-            req.on('error', (err) => {
-                reject(err);
-            });
-
-            req.end();
         });
     }
 
@@ -297,7 +410,7 @@ class ProxyPoolManager {
             total: all.length,
             healthy: healthy.length,
             cooldown: Math.max(0, all.length - healthy.length),
-            strategy: config?.proxyRotationStrategy || 'sticky-account',
+            strategy: this.overrideStrategy || config?.proxyRotationStrategy || 'sticky-account',
             enabled: this.isEnabled()
         };
     }

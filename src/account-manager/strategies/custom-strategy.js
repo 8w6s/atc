@@ -1,5 +1,7 @@
-import { BaseStrategy } from './base-strategy.js';
+import { BaseStrategy, clampIndex } from './base-strategy.js';
 import { MAX_WAIT_BEFORE_ERROR_MS } from '../../constants.js';
+import { normalizeEmail } from '../rate-limits.js';
+import { getModelQuotaFraction, getWeeklyQuotaFraction } from './quota-utils.js';
 import { logger } from '../../utils/logger.js';
 
 export const CUSTOM_BASE_CORES = ['locked', 'day-slots', 'session-idle', 'sticky-floor', 'quota-step'];
@@ -15,9 +17,74 @@ export function slugifyProfileId(name) {
     return clean || 'custom-profile';
 }
 
-export function normalizeCustomProfile(raw = {}) {
+/** Stable short hash (FNV-1a) of a profile's full identity. */
+function profileIdentityHash(raw = {}) {
+    const identity = [
+        String(raw.name || ''),
+        String(raw.baseCore || ''),
+        String(raw.maxDailyAccounts ?? ''),
+        String(raw.requireIdleGap ?? ''),
+        String(raw.minIdleSec ?? ''),
+        String(raw.minStaySec ?? ''),
+        String(raw.quotaStepPct ?? ''),
+        String(raw.floor5hPct ?? ''),
+        String(raw.floorWeeklyPct ?? ''),
+        String(raw.candidateOrder || ''),
+        String(raw.onUnavailable || '')
+    ].join('\n');
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < identity.length; i++) {
+        hash ^= identity.charCodeAt(i);
+        hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash.toString(16).padStart(8, '0').slice(0, 6);
+}
+
+/**
+ * Unique id for every profile in a list, in list order.
+ *
+ * Base slugs collide easily ("My Mode!" vs "My Mode?", or any two
+ * non-ASCII names, which slugify to the same fallback). When a base slug
+ * is shared, each colliding profile gets a stable suffix hashed from its
+ * full name + parameters, so `custom:<id>` resolves to exactly one
+ * profile. Fully identical duplicates additionally get their duplicate
+ * index appended. Non-colliding profiles keep their plain slug, so
+ * existing stored strategy names keep working.
+ *
+ * NOTE for the dashboard (outside this module): profile creation/listing
+ * should persist and display these resolved ids (see listCustomProfiles
+ * in strategies/index.js); saving a new profile by plain slug can still
+ * overwrite a colliding sibling there.
+ */
+export function resolveCustomProfileIds(profiles = []) {
+    const list = Array.isArray(profiles) ? profiles : [];
+    const baseSlugs = list.map(p => slugifyProfileId(p?.id || p?.name));
+    const slugCounts = new Map();
+    for (const slug of baseSlugs) slugCounts.set(slug, (slugCounts.get(slug) || 0) + 1);
+
+    const used = new Set();
+    return list.map((profile, index) => {
+        const base = baseSlugs[index];
+        if (slugCounts.get(base) === 1 && !used.has(base)) {
+            used.add(base);
+            return base;
+        }
+        const stem = base.slice(0, 21).replace(/-+$/, '') || 'custom-profile';
+        let candidate = `${stem}-${profileIdentityHash(profile)}`;
+        if (used.has(candidate)) {
+            // Identical name + parameters: disambiguate by list position.
+            let n = 2;
+            while (used.has(`${candidate}-${n}`)) n++;
+            candidate = `${candidate}-${n}`;
+        }
+        used.add(candidate);
+        return candidate;
+    });
+}
+
+export function normalizeCustomProfile(raw = {}, resolvedId = null) {
     const name = String(raw.name || 'Custom Safe Profile').trim().slice(0, 32) || 'Custom Safe Profile';
-    const id = slugifyProfileId(raw.id || name);
+    const id = resolvedId || slugifyProfileId(raw.id || name);
     const baseCore = CUSTOM_BASE_CORES.includes(raw.baseCore) ? raw.baseCore : 'day-slots';
     const maxDailyAccounts = Math.max(0, Math.min(10, Number.isFinite(Number(raw.maxDailyAccounts)) ? Math.round(Number(raw.maxDailyAccounts)) : 2));
     const requireIdleGap = raw.requireIdleGap !== undefined ? Boolean(raw.requireIdleGap) : true;
@@ -98,15 +165,20 @@ export function evaluateCustomProfileRisk(rawProfile = {}) {
 export class CustomStrategy extends BaseStrategy {
     #profile;
     #dayKey = '';
-    #dailyAllowed = new Set();
-    #boundEmail = null;
+    #dailyAllowed = new Set(); // normalized emails
+    #boundEmail = null; // normalized
     #boundSince = 0;
     #startFiveFrac = null;
     #lastRequestAt = 0;
 
     constructor(profile = {}, strategyConfig = {}) {
         super(strategyConfig);
-        this.#profile = normalizeCustomProfile(profile);
+        // Preserve an already-resolved unique id (may exceed the 28-char
+        // base slug when it carries a collision suffix).
+        const resolvedId = (typeof profile?.id === 'string' && /^[a-z0-9][a-z0-9-]*$/.test(profile.id))
+            ? profile.id
+            : null;
+        this.#profile = normalizeCustomProfile(profile, resolvedId);
     }
 
     getProfile() {
@@ -118,38 +190,26 @@ export class CustomStrategy extends BaseStrategy {
         return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
     }
 
+    // Quota for exactly the requested model; unknown (null) never blocks.
     #getFiveFrac(account, modelId) {
-        const models = account?.quota?.models;
-        if (!models || typeof models !== 'object') return null;
-        const q = (modelId && models[modelId]) || models['gemini-3.8-flash-high'] || Object.values(models)[0];
-        return typeof q?.remainingFraction === 'number' ? q.remainingFraction : null;
+        return getModelQuotaFraction(account, modelId);
     }
 
-    #getWeeklyFrac(account) {
-        const models = account?.quota?.models;
-        if (!models || typeof models !== 'object') return null;
-        const now = Date.now();
-        let lowest = null;
-        for (const [mId, info] of Object.entries(models)) {
-            if (!info || typeof info.remainingFraction !== 'number') continue;
-            const resetMs = info.resetTime ? Math.max(0, new Date(info.resetTime).getTime() - now) : 0;
-            const isWeekly = resetMs > 24 * 3600 * 1000 || mId.toLowerCase().includes('argon') || mId.toLowerCase().includes('weekly');
-            if (isWeekly && (lowest === null || info.remainingFraction < lowest)) {
-                lowest = info.remainingFraction;
-            }
-        }
-        return lowest;
+    // Weekly quota for exactly the requested model / explicit weekly field.
+    #getWeeklyFrac(account, modelId) {
+        return getWeeklyQuotaFraction(account, modelId);
     }
 
     #sortCandidates(candidates, modelId, currentIndex) {
         const order = this.#profile.candidateOrder;
         const copy = [...candidates];
+        // Unknown quota sorts as neutral; it is not treated as depleted.
         if (order === 'highest-5h') {
-            copy.sort((a, b) => (this.#getFiveFrac(b.account, modelId) ?? 0.5) - (this.#getFiveFrac(a.account, modelId) ?? 0.5));
+            copy.sort((a, b) => ((this.#getFiveFrac(b.account, modelId) ?? 0.5) - (this.#getFiveFrac(a.account, modelId) ?? 0.5)) || (a.index - b.index));
         } else if (order === 'highest-weekly') {
-            copy.sort((a, b) => (this.#getWeeklyFrac(b.account) ?? 0.8) - (this.#getWeeklyFrac(a.account) ?? 0.8));
+            copy.sort((a, b) => ((this.#getWeeklyFrac(b.account, modelId) ?? 0.8) - (this.#getWeeklyFrac(a.account, modelId) ?? 0.8)) || (a.index - b.index));
         } else if (order === 'lru') {
-            copy.sort((a, b) => (a.account.lastUsed || 0) - (b.account.lastUsed || 0));
+            copy.sort((a, b) => ((a.account.lastUsed || 0) - (b.account.lastUsed || 0)) || (a.index - b.index));
         } else {
             copy.sort((a, b) => {
                 const da = (a.index - currentIndex + 1000) % 1000;
@@ -168,44 +228,89 @@ export class CustomStrategy extends BaseStrategy {
             if (f5 !== null && f5 <= floor5h) return false;
         }
         if (floorWeekly > 0) {
-            const fw = this.#getWeeklyFrac(account);
+            const fw = this.#getWeeklyFrac(account, modelId);
             if (fw !== null && fw <= floorWeekly) return false;
         }
         return true;
     }
 
+    /**
+     * Maintain today's daily slot set.
+     *
+     * On a new day the set is elected from scratch (preferred/current
+     * account first). Within a day, slots whose account was deleted,
+     * disabled, or marked invalid are released and backfilled with other
+     * usable accounts, so disabling a daily slot mid-day cannot strand
+     * the strategy returning null until midnight. Transient blocks
+     * (rate limit, cooldown, runtime blocks) do NOT release a slot: the
+     * account is expected back, and swapping it out would expose an extra
+     * account that day for a temporary condition.
+     */
     #refreshDailySlots(accounts, preferredIdx, modelId) {
-        const today = this.#todayKey();
-        if (this.#dayKey === today && this.#dailyAllowed.size > 0) return;
-        this.#dayKey = today;
-        this.#dailyAllowed.clear();
-
         const cap = this.#profile.maxDailyAccounts;
+        const today = this.#todayKey();
+        if (this.#dayKey !== today) {
+            this.#dayKey = today;
+            this.#dailyAllowed.clear();
+        }
         if (cap <= 0) return;
+
+        const byEmail = new Map(accounts.map(a => [normalizeEmail(a.email), a]));
+        for (const email of [...this.#dailyAllowed]) {
+            const acc = byEmail.get(email);
+            if (!acc || acc.enabled === false || acc.isInvalid) {
+                this.#dailyAllowed.delete(email);
+            }
+        }
+        if (this.#dailyAllowed.size >= cap) return;
 
         const usable = accounts
             .map((account, index) => ({ account, index }))
-            .filter((it) => this.isAccountUsable(it.account, modelId));
+            .filter(it => this.isAccountUsable(it.account, modelId)
+                && !this.#dailyAllowed.has(normalizeEmail(it.account.email)));
         if (usable.length === 0) return;
 
-        const preferred = usable.find((u) => u.index === preferredIdx);
-        if (preferred) this.#dailyAllowed.add(preferred.account.email);
-
-        const ordered = this.#sortCandidates(usable, modelId, preferredIdx);
-        for (const item of ordered) {
-            if (this.#dailyAllowed.size >= cap) break;
-            this.#dailyAllowed.add(item.account.email);
+        // On first election of the day, keep the current account if usable.
+        if (this.#dailyAllowed.size === 0) {
+            const preferred = usable.find(u => u.index === preferredIdx);
+            if (preferred) this.#dailyAllowed.add(normalizeEmail(preferred.account.email));
         }
+        for (const item of this.#sortCandidates(usable, modelId, preferredIdx)) {
+            if (this.#dailyAllowed.size >= cap) break;
+            this.#dailyAllowed.add(normalizeEmail(item.account.email));
+        }
+    }
+
+    /**
+     * Admit an account into the daily set when there is no in-set
+     * alternative. Evicts a currently-unusable slot first so the set size
+     * stays within the daily cap whenever possible.
+     */
+    #admitToDaily(accounts, account, modelId) {
+        const cap = this.#profile.maxDailyAccounts;
+        const key = normalizeEmail(account.email);
+        if (cap <= 0 || this.#dailyAllowed.has(key)) return;
+        if (this.#dailyAllowed.size >= cap) {
+            const byEmail = new Map(accounts.map(a => [normalizeEmail(a.email), a]));
+            for (const email of this.#dailyAllowed) {
+                const acc = byEmail.get(email);
+                if (!acc || !this.isAccountUsable(acc, modelId)) {
+                    this.#dailyAllowed.delete(email);
+                    break;
+                }
+            }
+        }
+        this.#dailyAllowed.add(key);
     }
 
     selectAccount(accounts, modelId, options = {}) {
         const { currentIndex = 0, onSave } = options;
-        if (accounts.length === 0) {
-            return { account: null, index: currentIndex, waitMs: 0 };
+        if (!accounts || accounts.length === 0) {
+            return { account: null, index: clampIndex(currentIndex, 0), waitMs: 0 };
         }
 
         const now = Date.now();
-        let idx = currentIndex >= accounts.length ? 0 : currentIndex;
+        let idx = clampIndex(currentIndex, accounts.length);
         let current = accounts[idx];
         const p = this.#profile;
 
@@ -218,8 +323,12 @@ export class CustomStrategy extends BaseStrategy {
                 return { account: current, index: idx, waitMs: 0 };
             }
             const limit = modelId ? current?.modelRateLimits?.[modelId] : null;
-            if (current && !current.isInvalid && current.enabled !== false && limit?.isRateLimited && limit.resetTime) {
-                const waitMs = limit.resetTime - now;
+            const cooldownWaitMs = (typeof current?.coolingDownUntil === 'number' && Number.isFinite(current.coolingDownUntil))
+                ? current.coolingDownUntil - now
+                : 0;
+            if (current && !current.isInvalid && current.enabled !== false
+                && ((limit?.isRateLimited && limit.resetTime) || cooldownWaitMs > 0)) {
+                const waitMs = Math.max(limit?.resetTime ? limit.resetTime - now : 0, cooldownWaitMs);
                 if (waitMs > 0 && waitMs <= MAX_WAIT_BEFORE_ERROR_MS) {
                     return { account: null, index: idx, waitMs };
                 }
@@ -229,8 +338,9 @@ export class CustomStrategy extends BaseStrategy {
 
         this.#refreshDailySlots(accounts, idx, modelId);
 
-        if (!this.#boundEmail || this.#boundEmail !== current?.email) {
-            this.#boundEmail = current?.email || null;
+        const currentKey = normalizeEmail(current?.email);
+        if (!this.#boundEmail || this.#boundEmail !== currentKey) {
+            this.#boundEmail = currentKey || null;
             this.#boundSince = now;
             this.#startFiveFrac = this.#getFiveFrac(current, modelId);
         }
@@ -255,12 +365,28 @@ export class CustomStrategy extends BaseStrategy {
             proactiveDue = minStayMet && idleGapMet && (p.quotaStepPct === 0 || droppedPct >= p.quotaStepPct);
         }
 
-        const mustSwitch = !usable || !aboveFloors;
+        const dailyActive = p.maxDailyAccounts > 0;
+        const alternatives = accounts
+            .map((account, index) => ({ account, index }))
+            .filter(it => it.index !== idx && this.isAccountUsable(it.account, modelId));
+        const dailyAlternatives = dailyActive
+            ? alternatives.filter(it => this.#dailyAllowed.has(normalizeEmail(it.account.email)))
+            : alternatives;
+        // A current account outside today's set must not keep serving
+        // (that would exceed the daily cap) while an in-set alternative
+        // exists. With no in-set alternative it may serve as a last
+        // resort and is admitted to the set (see below).
+        const currentOutsideDaily = dailyActive && current && !this.#dailyAllowed.has(currentKey);
+        const mustSwitch = !usable || !aboveFloors
+            || (currentOutsideDaily && dailyAlternatives.length > 0);
 
         if (mustSwitch || proactiveDue) {
             if (!usable && p.onUnavailable === 'wait') {
                 const limit = modelId ? current?.modelRateLimits?.[modelId] : null;
-                const waitMs = limit?.resetTime ? (limit.resetTime - now) : 0;
+                const cooldownWaitMs = (typeof current?.coolingDownUntil === 'number' && Number.isFinite(current.coolingDownUntil))
+                    ? current.coolingDownUntil - now
+                    : 0;
+                const waitMs = Math.max(limit?.resetTime ? limit.resetTime - now : 0, cooldownWaitMs);
                 return {
                     account: null,
                     index: idx,
@@ -268,28 +394,23 @@ export class CustomStrategy extends BaseStrategy {
                 };
             }
 
-            let pool = accounts
-                .map((account, index) => ({ account, index }))
-                .filter((it) => it.index !== idx && this.isAccountUsable(it.account, modelId));
-
-            if (p.maxDailyAccounts > 0 && this.#dailyAllowed.size > 0) {
-                const dailyFiltered = pool.filter((it) => this.#dailyAllowed.has(it.account.email));
-                if (dailyFiltered.length > 0 || !mustSwitch) {
-                    pool = dailyFiltered;
-                } else if (this.#dailyAllowed.size < p.maxDailyAccounts) {
-                    /* Admit one new slot within daily cap */
-                    const orderedAll = this.#sortCandidates(pool, modelId, idx);
-                    if (orderedAll[0]) {
-                        this.#dailyAllowed.add(orderedAll[0].account.email);
-                        pool = [orderedAll[0]];
-                    }
-                } else {
-                    pool = [];
-                }
+            let pool = dailyAlternatives;
+            if (pool.length === 0 && mustSwitch && alternatives.length > 0 && !usable) {
+                // Every daily slot is transiently blocked and current is
+                // unusable: admit the best alternative (evicting an
+                // unusable slot) instead of returning null all day.
+                const best = this.#sortCandidates(alternatives, modelId, idx)[0];
+                this.#admitToDaily(accounts, best.account, modelId);
+                pool = [best];
             }
 
-            const floorHealthy = pool.filter((it) => this.#isAboveCustomFloors(it.account, modelId));
-            const candidates = floorHealthy.length > 0 ? floorHealthy : ( !usable ? pool : [] );
+            const floorHealthy = pool.filter(it => this.#isAboveCustomFloors(it.account, modelId));
+            // When current is outside the daily set, the daily cap wins
+            // over quota floors: an in-set account below its floor is
+            // still preferable to exposing an extra account today.
+            const candidates = (currentOutsideDaily && pool.length > 0)
+                ? pool
+                : (floorHealthy.length > 0 ? floorHealthy : (mustSwitch ? pool : []));
             const sorted = this.#sortCandidates(candidates, modelId, idx);
 
             if (sorted.length > 0) {
@@ -297,13 +418,18 @@ export class CustomStrategy extends BaseStrategy {
                 logger.info(`[CustomStrategy:${p.name}] Handover -> ${next.account.email}`);
                 current = next.account;
                 idx = next.index;
-                this.#boundEmail = current.email;
+                this.#boundEmail = normalizeEmail(current.email);
                 this.#boundSince = now;
                 this.#startFiveFrac = this.#getFiveFrac(current, modelId);
             }
         }
 
         if (current && this.isAccountUsable(current, modelId)) {
+            if (dailyActive && !this.#dailyAllowed.has(normalizeEmail(current.email))) {
+                // No in-set alternative existed; admit the account we are
+                // forced to use so the daily set reflects real exposure.
+                this.#admitToDaily(accounts, current, modelId);
+            }
             current.lastUsed = now;
             this.#lastRequestAt = now;
             if (onSave) onSave();

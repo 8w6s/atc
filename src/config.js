@@ -11,9 +11,29 @@ const DENIED_KEYS = ['__proto__', 'constructor', 'prototype'];
 
 const REPLACE_WHOLE_KEYS = new Set(['modelMapping']);
 
+/** Deep-clone plain data (objects/arrays); denied keys are dropped. */
+function cloneDeep(value) {
+    if (Array.isArray(value)) return value.map(cloneDeep);
+    if (isObject(value)) {
+        const out = {};
+        for (const key of Object.keys(value)) {
+            if (DENIED_KEYS.includes(key)) continue;
+            out[key] = cloneDeep(value[key]);
+        }
+        return out;
+    }
+    return value;
+}
+
+/**
+ * Deep-merge `source` over `target`. The result never shares nested
+ * objects/arrays with either input (in particular not with
+ * DEFAULT_CONFIG), so mutating the live config cannot corrupt defaults
+ * or the caller's update object. `undefined` in source deletes the key.
+ */
 function deepMerge(target, source) {
-    const output = { ...target };
-    if (isObject(target) && isObject(source)) {
+    const output = isObject(target) ? cloneDeep(target) : {};
+    if (isObject(source)) {
         Object.keys(source).forEach(key => {
             if (DENIED_KEYS.includes(key)) return;
             if (source[key] === undefined) {
@@ -21,19 +41,44 @@ function deepMerge(target, source) {
                 return;
             }
             if (REPLACE_WHOLE_KEYS.has(key) && isObject(source[key])) {
-                output[key] = { ...source[key] };
+                output[key] = cloneDeep(source[key]);
             } else if (isObject(source[key])) {
-                if (!(key in target) || !isObject(target[key])) {
-                    output[key] = deepMerge({}, source[key]);
-                } else {
-                    output[key] = deepMerge(target[key], source[key]);
-                }
+                output[key] = deepMerge(isObject(target?.[key]) ? target[key] : {}, source[key]);
             } else {
-                output[key] = source[key];
+                // Primitives and arrays (arrays replace wholesale, cloned).
+                output[key] = cloneDeep(source[key]);
             }
         });
     }
     return output;
+}
+
+// Reload listeners (e.g. constants.js refreshConstants). Notified after a
+// successful loadConfig/saveConfig. Re-entrant notifications are dropped
+// so a listener that itself reloads/saves cannot loop forever.
+const configReloadListeners = new Set();
+let notifyingReload = false;
+
+export function onConfigReload(fn) {
+    if (typeof fn !== 'function') return () => {};
+    configReloadListeners.add(fn);
+    return () => configReloadListeners.delete(fn);
+}
+
+function notifyConfigReload() {
+    if (notifyingReload) return;
+    notifyingReload = true;
+    try {
+        for (const fn of [...configReloadListeners]) {
+            try {
+                fn(config);
+            } catch (err) {
+                logger.error('[Config] onConfigReload listener failed:', err);
+            }
+        }
+    } finally {
+        notifyingReload = false;
+    }
 }
 
 // Default config
@@ -148,41 +193,78 @@ if (!fs.existsSync(CONFIG_DIR)) {
     }
 }
 
-// Load config
-let config = { ...DEFAULT_CONFIG };
+// Load config. `config` keeps a stable identity (importers hold the
+// reference); its contents are replaced wholesale on load/save. It is a
+// deep clone of the defaults, never the defaults object itself.
+let config = cloneDeep(DEFAULT_CONFIG);
+
+function replaceConfig(next) {
+    for (const k of Object.keys(config)) {
+        delete config[k];
+    }
+    Object.assign(config, next);
+}
+
+/** Env overrides apply to the in-memory config only, never to disk. */
+function applyEnvOverrides(target) {
+    if (process.env.API_KEY) target.apiKey = process.env.API_KEY;
+    if (process.env.GOOGLE_OAUTH_CLIENT_ID) {
+        target.oauth = { ...(target.oauth || {}), clientId: process.env.GOOGLE_OAUTH_CLIENT_ID };
+    }
+    if (process.env.GOOGLE_OAUTH_CLIENT_SECRET) {
+        target.oauth = { ...(target.oauth || {}), clientSecret: process.env.GOOGLE_OAUTH_CLIENT_SECRET };
+    }
+    if (process.env.DEBUG === 'true') target.debug = true;
+    if (process.env.DEV_MODE === 'true') target.devMode = true;
+    if (target.debug && !target.devMode) target.devMode = true;
+    return target;
+}
 
 function loadConfig() {
+    let next = cloneDeep(DEFAULT_CONFIG);
     try {
-        let next = { ...DEFAULT_CONFIG };
+        let configPath = null;
         if (fs.existsSync(CONFIG_FILE)) {
-            const fileContent = fs.readFileSync(CONFIG_FILE, 'utf8');
-            const userConfig = JSON.parse(fileContent);
-            next = deepMerge(DEFAULT_CONFIG, userConfig);
-        } else {
+            configPath = CONFIG_FILE;
+        } else if (process.env.ATC_ALLOW_CWD_CONFIG === 'true') {
+            // A config.json in the current working directory is NOT trusted
+            // by default: running atc inside an untrusted checkout must not
+            // silently adopt its apiKey/proxy/oauth settings. Opt in
+            // explicitly with ATC_ALLOW_CWD_CONFIG=true.
             const localConfigPath = path.resolve('config.json');
-            if (fs.existsSync(localConfigPath)) {
-                const fileContent = fs.readFileSync(localConfigPath, 'utf8');
-                const userConfig = JSON.parse(fileContent);
-                next = deepMerge(DEFAULT_CONFIG, userConfig);
+            if (fs.existsSync(localConfigPath)) configPath = localConfigPath;
+        }
+
+        if (configPath) {
+            const userConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+            if (!isObject(userConfig)) {
+                throw new Error(`config root is not an object in ${configPath}`);
             }
+            next = deepMerge(DEFAULT_CONFIG, userConfig);
         }
-
-        if (process.env.API_KEY) next.apiKey = process.env.API_KEY;
-        if (process.env.DEBUG === 'true') next.debug = true;
-        if (process.env.DEV_MODE === 'true') next.devMode = true;
-        if (next.debug && !next.devMode) next.devMode = true;
-
-        for (const k of Object.keys(config)) {
-            delete config[k];
-        }
-        Object.assign(config, next);
     } catch (error) {
-        logger.error('[Config] Error loading config:', error);
+        // Corrupt/unreadable config: keep defaults, log, and leave the
+        // file untouched (never delete or overwrite it here).
+        logger.error('[Config] Error loading config (keeping defaults, file left untouched):', error);
+        next = cloneDeep(DEFAULT_CONFIG);
     }
+    replaceConfig(applyEnvOverrides(next));
+    notifyConfigReload();
 }
 
 // Initial load
 loadConfig();
+
+/** Redact the password in a proxy URL, keeping scheme/user/host/port. */
+function redactProxyUrl(entry) {
+    if (typeof entry !== 'string') return entry;
+    // scheme://user:password@host... — password may not contain raw '/' or '@'
+    // in a well-formed URL (those must be percent-encoded).
+    return entry.replace(
+        /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/@:]+):([^/@]*)@/,
+        '$1:********@'
+    );
+}
 
 export function getPublicConfig() {
     // Create a deep copy and redact sensitive fields
@@ -191,8 +273,90 @@ export function getPublicConfig() {
     // Redact sensitive values
     if (publicConfig.apiKey) publicConfig.apiKey = '********';
     if (publicConfig.oauth?.clientSecret) publicConfig.oauth.clientSecret = '********';
+    if (Array.isArray(publicConfig.proxyIpPool)) {
+        publicConfig.proxyIpPool = publicConfig.proxyIpPool.map(redactProxyUrl);
+    }
 
     return publicConfig;
+}
+
+let configTmpCounter = 0;
+
+/** Atomically write config.json: temp file (0600) in the same dir + rename. */
+function writeConfigFileAtomic(json) {
+    fs.mkdirSync(CONFIG_DIR, { recursive: true });
+    const tmpPath = path.join(CONFIG_DIR, `config.json.${process.pid}.${++configTmpCounter}.tmp`);
+    fs.writeFileSync(tmpPath, json, { encoding: 'utf8', mode: 0o600 });
+    let renamed = false;
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 4 && !renamed; attempt++) {
+        try {
+            fs.renameSync(tmpPath, CONFIG_FILE);
+            renamed = true;
+        } catch (err) {
+            lastErr = err;
+            if (err.code === 'EPERM' || err.code === 'EACCES' || err.code === 'EBUSY') {
+                // Windows: transient reader handles; brief sync backoff.
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 35 * attempt);
+                continue;
+            }
+            try { fs.unlinkSync(tmpPath); } catch {}
+            throw err;
+        }
+    }
+    if (!renamed) {
+        // Fallback in-place write, still 0600.
+        try {
+            fs.writeFileSync(CONFIG_FILE, json, { encoding: 'utf8', mode: 0o600 });
+        } finally {
+            try { fs.unlinkSync(tmpPath); } catch {}
+        }
+        if (lastErr && process.env.DEBUG) {
+            logger.warn(`[Config] Atomic rename fallback used (${lastErr.code})`);
+        }
+    }
+    if (process.platform !== 'win32') {
+        try { fs.chmodSync(CONFIG_FILE, 0o600); } catch {}
+    }
+}
+
+/**
+ * Remove env-sourced secrets from the object about to be persisted.
+ * A secret is written only if that exact value was already on disk, or
+ * the caller explicitly passed a different value in `updates`.
+ */
+function stripEnvSecrets(toPersist, diskRaw, updates) {
+    const fields = [
+        {
+            env: process.env.API_KEY,
+            get: (o) => o?.apiKey,
+            set: (o, v) => { o.apiKey = v; },
+            diskValue: diskRaw?.apiKey,
+            updateValue: updates?.apiKey
+        },
+        {
+            env: process.env.GOOGLE_OAUTH_CLIENT_ID,
+            get: (o) => o?.oauth?.clientId,
+            set: (o, v) => { o.oauth = { ...(o.oauth || {}), clientId: v }; },
+            diskValue: diskRaw?.oauth?.clientId,
+            updateValue: updates?.oauth?.clientId
+        },
+        {
+            env: process.env.GOOGLE_OAUTH_CLIENT_SECRET,
+            get: (o) => o?.oauth?.clientSecret,
+            set: (o, v) => { o.oauth = { ...(o.oauth || {}), clientSecret: v }; },
+            diskValue: diskRaw?.oauth?.clientSecret,
+            updateValue: updates?.oauth?.clientSecret
+        }
+    ];
+    for (const field of fields) {
+        if (!field.env) continue;
+        if (field.get(toPersist) !== field.env) continue; // explicit different value
+        if (field.diskValue === field.env) continue; // already persisted before
+        if (field.updateValue !== undefined && field.updateValue !== field.env) continue;
+        // Came from the environment: restore whatever was on disk (or '').
+        field.set(toPersist, typeof field.diskValue === 'string' ? field.diskValue : '');
+    }
 }
 
 export function saveConfig(updates) {
@@ -202,20 +366,46 @@ export function saveConfig(updates) {
          * stale in-memory state cannot clobber port relocations or safety
          * settings written concurrently by CLI commands or the daemon.
          */
-        let diskBase = { ...DEFAULT_CONFIG };
+        let diskRaw = null;
         if (fs.existsSync(CONFIG_FILE)) {
+            let diskParsed = null;
+            let diskCorrupt = false;
             try {
-                const diskJson = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
-                diskBase = deepMerge(DEFAULT_CONFIG, diskJson);
-            } catch {}
+                diskParsed = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+                if (!isObject(diskParsed)) diskCorrupt = true;
+            } catch {
+                diskCorrupt = true;
+            }
+            if (diskCorrupt) {
+                // Never silently overwrite a corrupt config: preserve it
+                // first; if preservation fails, abort the save entirely.
+                let backupPath = `${CONFIG_FILE}.corrupt-${Date.now()}`;
+                for (let i = 1; fs.existsSync(backupPath); i++) {
+                    backupPath = `${CONFIG_FILE}.corrupt-${Date.now()}-${process.pid}-${i}`;
+                }
+                try {
+                    fs.renameSync(CONFIG_FILE, backupPath);
+                } catch (backupErr) {
+                    logger.error(`[Config] Existing config is corrupt and could not be preserved (${backupErr.message}); save aborted, file left untouched`);
+                    return false;
+                }
+                logger.warn(`[Config] Existing config was corrupt; preserved as ${backupPath} and writing a fresh config from defaults + updates`);
+            } else {
+                diskRaw = diskParsed;
+            }
         }
-        const merged = deepMerge(diskBase, updates);
-        for (const k of Object.keys(config)) {
-            delete config[k];
-        }
-        Object.assign(config, merged);
 
-        fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2) + '\n', 'utf8');
+        const diskBase = deepMerge(DEFAULT_CONFIG, diskRaw || {});
+        const merged = deepMerge(diskBase, isObject(updates) ? updates : {});
+
+        const toPersist = cloneDeep(merged);
+        stripEnvSecrets(toPersist, diskRaw, isObject(updates) ? updates : {});
+        writeConfigFileAtomic(JSON.stringify(toPersist, null, 2) + '\n');
+
+        // In-memory config reflects the save plus env overrides (which
+        // are intentionally not persisted).
+        replaceConfig(applyEnvOverrides(cloneDeep(merged)));
+        notifyConfigReload();
         return true;
     } catch (error) {
         logger.error('[Config] Failed to save config:', error);

@@ -62,15 +62,20 @@ export function getDisplayWidth(str) {
 
 export function truncateVisible(str, maxCols) {
     const raw = String(str ?? '');
-    if (getDisplayWidth(raw) <= maxCols) return raw;
+    const limit = Number.isFinite(maxCols) ? Math.floor(maxCols) : 0;
+    if (limit <= 0) return '';
+    if (getDisplayWidth(raw) <= limit) return raw;
+    if (limit === 1) return '…';
 
-    /* Walk plain/ANSI tokens so escape codes stay intact when clipping */
-    const tokenRe = /(\x1b\[[0-9;?]*[A-Za-z])|([\s\S])/g;
+    /* Walk plain/ANSI tokens so escape codes stay intact when clipping.
+       The `u` flag makes [\s\S] match a whole code point, so surrogate
+       pairs (emoji) are never split into lone surrogates. */
+    const tokenRe = /(\x1b\[[0-9;?]*[A-Za-z])|([\s\S])/gu;
     let out = '';
     let cols = 0;
     let sawAnsi = false;
     let match;
-    const budget = Math.max(0, maxCols - 1);
+    const budget = Math.max(0, limit - 1);
 
     while ((match = tokenRe.exec(raw)) !== null) {
         if (match[1]) {
@@ -94,8 +99,10 @@ export function truncateVisible(str, maxCols) {
 
 export function padEndVisible(str, targetCols) {
     const raw = String(str ?? '');
-    const clipped = getDisplayWidth(raw) > targetCols ? truncateVisible(raw, targetCols) : raw;
-    const pad = Math.max(0, targetCols - getDisplayWidth(clipped));
+    const target = Number.isFinite(targetCols) ? Math.max(0, Math.floor(targetCols)) : 0;
+    if (target === 0) return '';
+    const clipped = getDisplayWidth(raw) > target ? truncateVisible(raw, target) : raw;
+    const pad = Math.max(0, target - getDisplayWidth(clipped));
     return clipped + ' '.repeat(pad);
 }
 

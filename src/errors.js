@@ -183,29 +183,63 @@ export class AccountForbiddenError extends AntigravityError {
     }
 }
 
+/*
+ * Classification helpers below are null-safe: they accept null,
+ * undefined, strings, plain objects, numbers, or anything else that can
+ * be thrown in JS, and return false instead of crashing the catch block
+ * that called them.
+ */
+function errorMessage(error) {
+    try {
+        if (typeof error === 'string') return error;
+        if (error && typeof error.message === 'string') return error.message;
+        if (error && error.message != null) return String(error.message);
+    } catch { /* hostile getter etc. */ }
+    return '';
+}
+
+function errorName(error) {
+    try {
+        return (error && typeof error.name === 'string') ? error.name : '';
+    } catch {
+        return '';
+    }
+}
+
+function errorCode(error) {
+    try {
+        return (error && typeof error.code === 'string') ? error.code : '';
+    } catch {
+        return '';
+    }
+}
+
 /**
  * Check if an error is an account forbidden error (403 VALIDATION_REQUIRED / PERMISSION_DENIED)
  * These errors indicate the account itself is blocked and need account rotation, not endpoint rotation.
- * @param {Error} error - Error to check
+ * @param {*} error - Error to check
  * @returns {boolean}
  */
 export function isAccountForbiddenError(error) {
     if (error instanceof AccountForbiddenError) return true;
+    if (errorName(error) === 'AccountForbiddenError') return true;
+    if (errorCode(error) === 'ACCOUNT_FORBIDDEN') return true;
     // Fallback string check only for errors that couldn't use the typed class
     // (e.g., errors crossing module boundaries). Only match our own prefixed format.
-    const msg = (error.message || '');
-    return msg.startsWith('ACCOUNT_FORBIDDEN:');
+    return errorMessage(error).startsWith('ACCOUNT_FORBIDDEN:');
 }
 
 /**
  * Check if an error is a rate limit error
  * Works with both custom error classes and legacy string-based errors
- * @param {Error} error - Error to check
+ * @param {*} error - Error to check
  * @returns {boolean}
  */
 export function isRateLimitError(error) {
     if (error instanceof RateLimitError) return true;
-    const msg = (error.message || '').toLowerCase();
+    if (errorName(error) === 'RateLimitError') return true;
+    if (errorCode(error) === 'RATE_LIMITED') return true;
+    const msg = errorMessage(error).toLowerCase();
     return msg.includes('429') ||
         msg.includes('resource_exhausted') ||
         msg.includes('quota_exhausted') ||
@@ -215,12 +249,14 @@ export function isRateLimitError(error) {
 /**
  * Check if an error is an authentication error
  * Works with both custom error classes and legacy string-based errors
- * @param {Error} error - Error to check
+ * @param {*} error - Error to check
  * @returns {boolean}
  */
 export function isAuthError(error) {
     if (error instanceof AuthError) return true;
-    const msg = (error.message || '').toUpperCase();
+    if (errorName(error) === 'AuthError') return true;
+    if (errorCode(error) === 'AUTH_INVALID') return true;
+    const msg = errorMessage(error).toUpperCase();
     return msg.includes('AUTH_INVALID') ||
         msg.includes('INVALID_GRANT') ||
         msg.includes('TOKEN REFRESH FAILED');
@@ -228,24 +264,27 @@ export function isAuthError(error) {
 
 /**
  * Check if an error is an empty response error
- * @param {Error} error - Error to check
+ * @param {*} error - Error to check
  * @returns {boolean}
  */
 export function isEmptyResponseError(error) {
     return error instanceof EmptyResponseError ||
-        error?.name === 'EmptyResponseError';
+        errorName(error) === 'EmptyResponseError' ||
+        errorCode(error) === 'EMPTY_RESPONSE';
 }
 
 /**
  * Check if an error is a capacity exhausted error (model overload, not user quota)
  * This is different from quota exhaustion - capacity issues are temporary infrastructure
  * limits that should be retried on the SAME account with shorter delays
- * @param {Error} error - Error to check
+ * @param {*} error - Error to check
  * @returns {boolean}
  */
 export function isCapacityExhaustedError(error) {
     if (error instanceof CapacityExhaustedError) return true;
-    const msg = (error.message || '').toLowerCase();
+    if (errorName(error) === 'CapacityExhaustedError') return true;
+    if (errorCode(error) === 'CAPACITY_EXHAUSTED') return true;
+    const msg = errorMessage(error).toLowerCase();
     return msg.includes('model_capacity_exhausted') ||
         msg.includes('capacity_exhausted') ||
         msg.includes('model is currently overloaded') ||

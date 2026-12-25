@@ -3,12 +3,20 @@
  * Cleans and transforms JSON schemas for Gemini/Antigravity API compatibility
  *
  * Uses a multi-phase pipeline matching opencode-antigravity-auth approach:
- * - Phase 1: Convert $refs to description hints
+ * - Phase 1: Resolve internal $refs against $defs/definitions (inlining
+ *   the referenced schema); only unresolvable/external/cyclic refs
+ *   degrade to description hints
  * - Phase 2a: Merge allOf schemas
  * - Phase 2b: Flatten anyOf/oneOf (select best option)
  * - Phase 2c: Flatten type arrays + update required for nullable
- * - Phase 3: Remove unsupported keywords
+ * - Phase 3: Remove unsupported keywords (a schema-valued
+ *   additionalProperties — a map type — is preserved and cleaned)
  * - Phase 4: Final cleanup (required array validation)
+ *
+ * Pipeline order matters: cleanSchema must run BEFORE sanitizeSchema.
+ * sanitizeSchema is an allowlist; running it first used to strip
+ * anyOf/$ref/additionalProperties before cleanSchema could resolve
+ * them, collapsing such properties into a mandatory {reason} placeholder.
  */
 
 /**
@@ -22,6 +30,9 @@
 function appendDescriptionHint(schema, hint) {
     if (!schema || typeof schema !== 'object') return schema;
     const result = { ...schema };
+    if (result.description === hint || result.description?.includes(`(${hint})`)) {
+        return result; // hint already present (pipeline phases recurse)
+    }
     result.description = result.description
         ? `${result.description} (${hint})`
         : hint;
@@ -52,58 +63,56 @@ function scoreSchemaOption(schema) {
 }
 
 /**
- * Convert $ref references to description hints.
- * Replaces { $ref: "#/$defs/Foo" } with { type: "object", description: "See: Foo" }
- *
- * @param {Object} schema - Schema to process
- * @returns {Object} Schema with refs converted to hints
+ * Resolve internal $ref references by inlining the referenced schema.
+ * Supports "#/$defs/Foo", "#/definitions/Foo" and generic JSON pointers
+ * into the root document ("#/properties/x"). Sibling keywords next to
+ * $ref override the referenced schema. Unresolvable, external or cyclic
+ * refs degrade to a description hint instead of losing the property.
+ * $defs/definitions blocks are consumed (removed) once resolved.
  */
-function convertRefsToHints(schema) {
+function resolveRefs(schema, root = schema, seen = new Set()) {
     if (!schema || typeof schema !== 'object') return schema;
-    if (Array.isArray(schema)) return schema.map(convertRefsToHints);
+    if (Array.isArray(schema)) return schema.map(item => resolveRefs(item, root, seen));
 
-    const result = { ...schema };
-
-    // Handle $ref at this level
-    if (result.$ref && typeof result.$ref === 'string') {
-        // Extract definition name from ref path (e.g., "#/$defs/Foo" -> "Foo")
-        const parts = result.$ref.split('/');
-        const defName = parts[parts.length - 1] || 'unknown';
+    if (typeof schema.$ref === 'string') {
+        const ref = schema.$ref;
+        const { $ref, $defs, definitions, ...siblings } = schema;
+        let target = null;
+        if (ref.startsWith('#/') && !seen.has(ref)) {
+            target = root;
+            for (const rawSegment of ref.slice(2).split('/')) {
+                const segment = decodeURIComponent(rawSegment).replace(/~1/g, '/').replace(/~0/g, '~');
+                if (!target || typeof target !== 'object' || !(segment in target)) {
+                    target = null;
+                    break;
+                }
+                target = target[segment];
+            }
+        }
+        if (target && typeof target === 'object') {
+            const resolved = resolveRefs(
+                JSON.parse(JSON.stringify(target)),
+                root,
+                new Set([...seen, ref])
+            );
+            const merged = { ...resolved, ...siblings };
+            // Siblings may themselves contain refs (e.g. in properties).
+            return resolveRefs(merged, root, seen);
+        }
+        const defName = ref.split('/').pop() || 'unknown';
         const hint = `See: ${defName}`;
-
-        // Merge with existing description if present
-        const description = result.description
-            ? `${result.description} (${hint})`
-            : hint;
-
-        // Replace with object type and hint
-        return { type: 'object', description };
+        return {
+            type: siblings.type || 'object',
+            ...siblings,
+            description: siblings.description ? `${siblings.description} (${hint})` : hint
+        };
     }
 
-    // Recursively process properties
-    if (result.properties && typeof result.properties === 'object') {
-        result.properties = {};
-        for (const [key, value] of Object.entries(schema.properties)) {
-            result.properties[key] = convertRefsToHints(value);
-        }
+    const result = {};
+    for (const [key, value] of Object.entries(schema)) {
+        if (key === '$defs' || key === 'definitions') continue;
+        result[key] = resolveRefs(value, root, seen);
     }
-
-    // Recursively process items
-    if (result.items) {
-        if (Array.isArray(result.items)) {
-            result.items = result.items.map(convertRefsToHints);
-        } else if (typeof result.items === 'object') {
-            result.items = convertRefsToHints(result.items);
-        }
-    }
-
-    // Recursively process anyOf/oneOf/allOf
-    for (const key of ['anyOf', 'oneOf', 'allOf']) {
-        if (Array.isArray(result[key])) {
-            result[key] = result[key].map(convertRefsToHints);
-        }
-    }
-
     return result;
 }
 
@@ -259,10 +268,48 @@ function flattenAnyOfOneOf(schema) {
                     }
                 }
 
+                // Union of object variants: keep every variant's
+                // properties (not just the best-scoring one) so fields
+                // from other variants remain callable. Required becomes
+                // the intersection — only fields every variant requires.
+                const objectOptions = options.filter(o => o && typeof o === 'object'
+                    && (o.type === 'object' || o.properties));
+                if (objectOptions.length > 1 && result.type === 'object') {
+                    const mergedProps = {};
+                    for (const option of objectOptions) {
+                        for (const [k, v] of Object.entries(option.properties || {})) {
+                            if (!(k in mergedProps)) mergedProps[k] = flattenAnyOfOneOf(v);
+                        }
+                    }
+                    result.properties = { ...mergedProps, ...(result.properties || {}) };
+                    // Parent properties (already in result) win on conflict;
+                    // recompute required as variant intersection unless the
+                    // parent declared its own.
+                    if (!Array.isArray(schema.required)) {
+                        let required = null;
+                        for (const option of objectOptions) {
+                            const req = new Set(Array.isArray(option.required) ? option.required : []);
+                            required = required === null ? req : new Set([...required].filter(r => req.has(r)));
+                        }
+                        if (required && required.size > 0) result.required = [...required];
+                        else delete result.required;
+                    }
+                    result = appendDescriptionHint(result, `One of ${objectOptions.length} object variants`);
+                }
+
+                // Union of same-type enum variants: merge the values.
+                const enumOptions = options.filter(o => o && typeof o === 'object' && Array.isArray(o.enum));
+                if (enumOptions.length > 1
+                    && enumOptions.every(o => !o.type || o.type === result.type)) {
+                    result.enum = [...new Set(enumOptions.flatMap(o => o.enum))];
+                }
+
                 // Add type hint if multiple types existed
                 if (typeNames.length > 1) {
                     const uniqueTypes = [...new Set(typeNames)];
-                    result = appendDescriptionHint(result, `Accepts: ${uniqueTypes.join(' | ')}`);
+                    if (uniqueTypes.length > 1) {
+                        result = appendDescriptionHint(result, `Accepts: ${uniqueTypes.join(' | ')}`);
+                    }
                 }
             }
         }
@@ -482,14 +529,43 @@ function flattenTypeArrays(schema, nullableProps = null, currentPropName = null)
 }
 
 /**
+ * Infer a JSON Schema type from enum/const values when none is declared.
+ */
+function inferTypeFromValues(values) {
+    if (!Array.isArray(values) || values.length === 0) return null;
+    if (values.every(v => typeof v === 'boolean')) return 'boolean';
+    if (values.every(v => typeof v === 'number' && Number.isInteger(v))) return 'integer';
+    if (values.every(v => typeof v === 'number')) return 'number';
+    if (values.every(v => typeof v === 'string')) return 'string';
+    return null;
+}
+
+/**
  * Sanitize JSON Schema for Antigravity API compatibility.
  * Uses allowlist approach - only permit known-safe JSON Schema features.
+ * The allowlist includes anyOf/oneOf/allOf/$ref/$defs/additionalProperties
+ * so union, reference and map schemas survive sanitization (cleanSchema
+ * normally resolves/flattens them first; sanitizeSchema must not destroy
+ * them when used on its own either).
  * Converts "const" to equivalent "enum" for compatibility.
  * Generates placeholder schema for empty tool schemas.
+ *
+ * Enum/const values keep their native type when the declared type is
+ * integer/number/boolean — they are NOT coerced to strings. Only
+ * string-typed (or untyped, non-inferable) enums are stringified, which
+ * is what Google's TYPE_STRING enum entries require.
  */
-export function sanitizeSchema(schema) {
-    if (!schema || typeof schema !== 'object') {
-        // Empty/missing schema - generate placeholder with reason property
+export function sanitizeSchema(schema, isRoot = true) {
+    if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+        if (!isRoot) {
+            // A nested boolean/missing schema: `true`/missing = anything,
+            // `false` = nothing. Approximate with a string schema rather
+            // than inventing a mandatory {reason} property.
+            return schema === false
+                ? { type: 'string', description: 'No value allowed' }
+                : { type: 'string' };
+        }
+        // Empty/missing tool schema - generate placeholder with reason property
         return {
             type: 'object',
             properties: {
@@ -502,7 +578,6 @@ export function sanitizeSchema(schema) {
         };
     }
 
-    // Allowlist of permitted JSON Schema fields
     const ALLOWED_FIELDS = new Set([
         'type',
         'description',
@@ -510,66 +585,96 @@ export function sanitizeSchema(schema) {
         'required',
         'items',
         'enum',
-        'title'
+        'title',
+        'anyOf',
+        'oneOf',
+        'allOf',
+        '$ref',
+        '$defs',
+        'definitions',
+        'additionalProperties',
+        'nullable'
     ]);
+
+    const declaredType = typeof schema.type === 'string' ? schema.type.toLowerCase() : null;
+    const keepNativeEnum = ['integer', 'number', 'boolean'].includes(declaredType);
 
     const sanitized = {};
 
     for (const [key, value] of Object.entries(schema)) {
-        // Convert "const" to "enum" for compatibility
         if (key === 'const') {
-            // Google's API rejects non-string enum values (TYPE_STRING).
-            // Convert booleans/numbers to strings, or skip if the value is
-            // not a simple scalar.
             if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
-                sanitized.enum = [String(value)];
+                sanitized.enum = [keepNativeEnum || typeof value === 'string' ? value : String(value)];
+                if (!declaredType && typeof value !== 'string' && keepNativeEnum === false) {
+                    // Untyped numeric/boolean const: keep the value native
+                    // and let type inference below describe it accurately.
+                    sanitized.enum = [value];
+                }
             } else {
-                // For complex const values, add as description hint instead
-                // local fix: `sanitized` is a const; merge the hint instead of reassigning
                 Object.assign(sanitized, appendDescriptionHint(sanitized, `Must be: ${JSON.stringify(value)}`));
             }
             continue;
         }
 
-        // Skip fields not in allowlist
         if (!ALLOWED_FIELDS.has(key)) {
             continue;
         }
 
-        // Sanitize enum values: Google requires TYPE_STRING for enum entries
         if (key === 'enum' && Array.isArray(value)) {
-            sanitized.enum = value.map(v => (typeof v === 'string') ? v : String(v));
+            sanitized.enum = keepNativeEnum
+                ? [...value]
+                : value.map(v => (typeof v === 'string' || inferTypeFromValues(value) ? v : String(v)));
             continue;
         }
 
-        if (key === 'properties' && value && typeof value === 'object') {
+        if (key === 'properties' && value && typeof value === 'object' && !Array.isArray(value)) {
             sanitized.properties = {};
             for (const [propKey, propValue] of Object.entries(value)) {
-                sanitized.properties[propKey] = sanitizeSchema(propValue);
+                sanitized.properties[propKey] = sanitizeSchema(propValue, false);
+            }
+        } else if ((key === '$defs' || key === 'definitions') && value && typeof value === 'object' && !Array.isArray(value)) {
+            sanitized[key] = {};
+            for (const [defKey, defValue] of Object.entries(value)) {
+                sanitized[key][defKey] = sanitizeSchema(defValue, false);
             }
         } else if (key === 'items' && value && typeof value === 'object') {
-            if (Array.isArray(value)) {
-                sanitized.items = value.map(item => sanitizeSchema(item));
-            } else {
-                sanitized.items = sanitizeSchema(value);
-            }
+            sanitized.items = Array.isArray(value)
+                ? value.map(item => sanitizeSchema(item, false))
+                : sanitizeSchema(value, false);
+        } else if ((key === 'anyOf' || key === 'oneOf' || key === 'allOf') && Array.isArray(value)) {
+            sanitized[key] = value.map(item => sanitizeSchema(item, false));
+        } else if (key === 'additionalProperties' && value && typeof value === 'object') {
+            // Map type: keep the value schema.
+            sanitized.additionalProperties = sanitizeSchema(value, false);
+        } else if (key === 'required' && Array.isArray(value)) {
+            sanitized.required = value.filter(v => typeof v === 'string');
         } else if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-            sanitized[key] = sanitizeSchema(value);
+            sanitized[key] = sanitizeSchema(value, false);
         } else {
             sanitized[key] = value;
         }
     }
 
-    // Ensure we have at least a type
-    if (!sanitized.type) {
-        sanitized.type = 'object';
+    // Ensure we have at least a type — unless a union/ref already defines
+    // the shape, or an enum lets us infer it.
+    if (!sanitized.type && !sanitized.anyOf && !sanitized.oneOf && !sanitized.allOf && !sanitized.$ref) {
+        sanitized.type = inferTypeFromValues(sanitized.enum)
+            || (sanitized.properties || sanitized.additionalProperties ? 'object' : 'object');
     }
 
-    // If object type with no properties, add placeholder
-    if (sanitized.type === 'object' && (!sanitized.properties || Object.keys(sanitized.properties).length === 0)) {
+    // Placeholder only for a truly empty object schema: no properties, no
+    // map value schema, no union/ref. A map or union must never gain a
+    // mandatory {reason} property.
+    const isObjectType = typeof sanitized.type === 'string' && sanitized.type.toLowerCase() === 'object';
+    const hasProperties = sanitized.properties && Object.keys(sanitized.properties).length > 0;
+    if (isObjectType && !hasProperties
+        && sanitized.additionalProperties === undefined
+        && !sanitized.description?.includes('No extra properties allowed')
+        && !sanitized.anyOf && !sanitized.oneOf && !sanitized.allOf && !sanitized.$ref) {
+        const upper = sanitized.type === 'OBJECT';
         sanitized.properties = {
             reason: {
-                type: 'string',
+                type: upper ? 'STRING' : 'string',
                 description: 'Reason for calling this tool'
             }
         };
@@ -608,11 +713,14 @@ function toGoogleType(type) {
  * @returns {Object} Cleaned schema safe for Gemini API
  */
 export function cleanSchema(schema) {
+    if (schema === true) return { type: 'STRING' };
+    if (schema === false) return { type: 'STRING', description: 'No value allowed' };
     if (!schema || typeof schema !== 'object') return schema;
     if (Array.isArray(schema)) return schema.map(cleanSchema);
 
-    // Phase 1: Convert $refs to hints
-    let result = convertRefsToHints(schema);
+    // Phase 1: Resolve internal $refs against the root document's
+    // $defs/definitions (nested recursion below would lose the root).
+    let result = resolveRefs(schema);
 
     // Phase 1b: Add enum hints (preserves enum info in description)
     result = addEnumHints(result);
@@ -634,7 +742,7 @@ export function cleanSchema(schema) {
 
     // Phase 3: Remove unsupported keywords
     const unsupported = [
-        'additionalProperties', 'default', '$schema', '$defs',
+        'default', '$schema', '$defs',
         'definitions', '$ref', '$id', '$comment', 'title',
         'minLength', 'maxLength', 'pattern', 'format',
         'minItems', 'maxItems', 'examples', 'allOf', 'anyOf', 'oneOf'
@@ -642,6 +750,13 @@ export function cleanSchema(schema) {
 
     for (const key of unsupported) {
         delete result[key];
+    }
+
+    // additionalProperties: a schema value is a map type and must survive
+    // (cleaned in Phase 4). The boolean form is dropped — `false` was
+    // already turned into a description hint above, `true` is the default.
+    if (typeof result.additionalProperties === 'boolean') {
+        delete result.additionalProperties;
     }
 
     // Check for unsupported 'format' in string types
@@ -653,25 +768,41 @@ export function cleanSchema(schema) {
     }
 
     // Phase 4: Final cleanup - recursively clean nested schemas and validate required
-    if (result.properties && typeof result.properties === 'object') {
+    const cleanNested = (value) => (
+        value && typeof value === 'object' ? cleanSchema(value) : cleanSchema(value === false ? false : true)
+    );
+
+    if (result.properties && typeof result.properties === 'object' && !Array.isArray(result.properties)) {
         const newProps = {};
         for (const [key, value] of Object.entries(result.properties)) {
-            newProps[key] = cleanSchema(value);
+            newProps[key] = cleanNested(value);
         }
         result.properties = newProps;
     }
 
     if (result.items) {
-        if (Array.isArray(result.items)) {
-            result.items = result.items.map(cleanSchema);
-        } else if (typeof result.items === 'object') {
-            result.items = cleanSchema(result.items);
-        }
+        result.items = Array.isArray(result.items)
+            ? result.items.map(cleanNested)
+            : cleanNested(result.items);
     }
 
-    // Validate that required array only contains properties that exist
-    if (result.required && Array.isArray(result.required) && result.properties) {
-        const definedProps = new Set(Object.keys(result.properties));
+    if (result.additionalProperties && typeof result.additionalProperties === 'object') {
+        result.additionalProperties = cleanSchema(result.additionalProperties);
+    }
+
+    // Infer a missing type from shape/enum before upper-casing.
+    if (!result.type) {
+        if (result.properties || result.additionalProperties) result.type = 'object';
+        else if (result.items) result.type = 'array';
+        else if (Array.isArray(result.enum)) result.type = inferTypeFromValues(result.enum) || 'string';
+    }
+
+    // Validate that required array only contains properties that exist.
+    // For a pure map (additionalProperties without properties) required
+    // keys cannot be declared, so drop them rather than emit an invalid
+    // schema.
+    if (Array.isArray(result.required)) {
+        const definedProps = new Set(Object.keys(result.properties || {}));
         result.required = result.required.filter(prop => definedProps.has(prop));
         if (result.required.length === 0) {
             delete result.required;
@@ -719,6 +850,7 @@ export function cleanSchema(schema) {
     if (result.type !== 'OBJECT') {
         delete result.properties;
         delete result.required;
+        delete result.additionalProperties;
     }
 
     return result;

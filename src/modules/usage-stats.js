@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 
 import { USAGE_HISTORY_PATH } from '../constants.js';
 import { logger } from '../utils/logger.js';
@@ -13,38 +14,98 @@ const MAX_RECENT_EVENTS = 150;
 let history = {};
 let isDirty = false;
 let seqCounter = 0;
+let middlewareInstalled = false;
 const recentEvents = [];
+const routeApps = new WeakSet();
+
+function isPlainObject(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function safeNum(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : 0;
+}
 
 function getFamily(modelId) {
-    const lower = (modelId || '').toLowerCase();
+    const lower = String(modelId || '').toLowerCase();
     if (lower.includes('claude')) return 'claude';
     if (lower.includes('gemini')) return 'gemini';
     return 'other';
 }
 
 function getShortName(modelId, family) {
-    if (family === 'other') return modelId;
-    return modelId.replace(new RegExp(`^${family}-`, 'i'), '');
+    const id = String(modelId || '');
+    if (family === 'other') return id;
+    return id.replace(new RegExp(`^${family}-`, 'i'), '');
+}
+
+/**
+ * Coerce parsed usage-history JSON into a safe shape. Anything that is
+ * not { "<iso-hour>": { ...numeric counters / nested counter objects } }
+ * is dropped instead of crashing recordTelemetry later.
+ */
+export function sanitizeUsageHistory(parsed) {
+    if (!isPlainObject(parsed)) return {};
+    const clean = {};
+    for (const [key, bucket] of Object.entries(parsed)) {
+        if (Number.isNaN(Date.parse(key)) || !isPlainObject(bucket)) continue;
+        clean[key] = sanitizeBucket(bucket);
+    }
+    return clean;
+}
+
+function sanitizeBucket(bucket) {
+    const out = {};
+    for (const [key, value] of Object.entries(bucket)) {
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+        if (typeof value === 'number' && Number.isFinite(value)) {
+            out[key] = value;
+        } else if (isPlainObject(value)) {
+            out[key] = sanitizeBucket(value);
+        }
+        // strings/arrays/null/NaN in counter positions are dropped
+    }
+    if (typeof out._total !== 'number') out._total = 0;
+    return out;
 }
 
 function load() {
     try {
         if (fs.existsSync(OLD_HISTORY_FILE) && !fs.existsSync(HISTORY_FILE)) {
             logger.info('[UsageStats] Migrating legacy usage data...');
-            if (!fs.existsSync(DATA_DIR)) {
-                fs.mkdirSync(DATA_DIR, { recursive: true });
-            }
+            fs.mkdirSync(DATA_DIR, { recursive: true });
             fs.copyFileSync(OLD_HISTORY_FILE, HISTORY_FILE);
             logger.info(`[UsageStats] Migration complete: ${OLD_HISTORY_FILE} -> ${HISTORY_FILE}`);
         }
 
-        if (!fs.existsSync(DATA_DIR)) {
-            fs.mkdirSync(DATA_DIR, { recursive: true });
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+        if (!fs.existsSync(HISTORY_FILE)) {
+            history = {};
+            return;
         }
-        if (fs.existsSync(HISTORY_FILE)) {
-            const data = fs.readFileSync(HISTORY_FILE, 'utf8');
-            history = JSON.parse(data);
+        const data = fs.readFileSync(HISTORY_FILE, 'utf8');
+        if (!data.trim()) {
+            history = {};
+            return;
         }
+        let parsed;
+        try {
+            parsed = JSON.parse(data);
+        } catch {
+            // Preserve the corrupt file for manual recovery instead of
+            // letting the next save silently overwrite 30 days of history.
+            const backupPath = `${HISTORY_FILE}.corrupt-${Date.now()}`;
+            try {
+                fs.renameSync(HISTORY_FILE, backupPath);
+                logger.error(`[UsageStats] Corrupt history moved to ${backupPath}`);
+            } catch (renameError) {
+                logger.error('[UsageStats] Corrupt history could not be preserved:', renameError);
+            }
+            history = {};
+            return;
+        }
+        history = sanitizeUsageHistory(parsed);
     } catch (err) {
         logger.error('[UsageStats] Failed to load history:', err);
         history = {};
@@ -53,119 +114,149 @@ function load() {
 
 function save() {
     if (!isDirty) return;
+    const tmpPath = path.join(
+        DATA_DIR,
+        `.${path.basename(HISTORY_FILE)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
+    );
     try {
-        fs.writeFileSync(HISTORY_FILE, JSON.stringify(history, null, 2));
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+        // Atomic: a crash mid-write can only lose the temp file, never
+        // truncate the real history.
+        fs.writeFileSync(tmpPath, JSON.stringify(history, null, 2), { mode: 0o600 });
+        fs.renameSync(tmpPath, HISTORY_FILE);
         isDirty = false;
     } catch (err) {
+        try { fs.unlinkSync(tmpPath); } catch { /* already gone */ }
         logger.error('[UsageStats] Failed to save history:', err);
     }
 }
 
 function prune() {
-    const now = new Date();
-    const cutoff = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-
+    const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
     let pruned = false;
-    Object.keys(history).forEach((key) => {
-        if (new Date(key) < cutoff) {
+    for (const key of Object.keys(history)) {
+        const ts = Date.parse(key);
+        if (Number.isNaN(ts) || ts < cutoff) {
             delete history[key];
             pruned = true;
         }
-    });
-
+    }
     if (pruned) isDirty = true;
 }
 
 function getHourBucket(date = new Date()) {
+    if (!isPlainObject(history)) history = {};
     const d = new Date(date.getTime());
     d.setMinutes(0, 0, 0);
     const key = d.toISOString();
-    if (!history[key]) {
+    if (!isPlainObject(history[key])) {
         history[key] = { _total: 0 };
     }
     return history[key];
 }
 
-function track(modelId) {
-    if (!modelId) return;
-    const hourData = getHourBucket();
-    const family = getFamily(modelId);
-    const shortName = getShortName(modelId, family);
-
-    if (!hourData[family]) {
-        hourData[family] = { _subtotal: 0 };
-    }
-
-    hourData[family][shortName] = (hourData[family][shortName] || 0) + 1;
-    hourData[family]._subtotal = (hourData[family]._subtotal || 0) + 1;
-    hourData._total = (hourData._total || 0) + 1;
-    isDirty = true;
+function ensureCounterObject(parent, key, defaults) {
+    if (!isPlainObject(parent[key])) parent[key] = { ...defaults };
+    return parent[key];
 }
 
+function increment(obj, key, by = 1) {
+    obj[key] = safeNum(obj[key]) + by;
+}
+
+function track(modelId) {
+    try {
+        if (!modelId || typeof modelId !== 'string') return;
+        const hourData = getHourBucket();
+        const family = getFamily(modelId);
+        const shortName = getShortName(modelId, family);
+        const famObj = ensureCounterObject(hourData, family, { _subtotal: 0 });
+        increment(famObj, shortName);
+        increment(famObj, '_subtotal');
+        increment(hourData, '_total');
+        isDirty = true;
+    } catch (err) {
+        logger.error('[UsageStats] Failed to track usage:', err);
+    }
+}
+
+/**
+ * Record one request's telemetry. Called from the response path, so it
+ * must never throw — bad input or a corrupt in-memory shape is logged
+ * and swallowed rather than masking the real upstream result/error.
+ */
 function recordTelemetry(entry = {}) {
-    const {
-        reqModel = 'unknown',
-        targetModel = reqModel,
-        account = null,
-        status = 200,
-        durationMs = 0,
-        ttftMs = null,
-        inputTokens = 0,
-        outputTokens = 0,
-        errorType = null
-    } = entry;
+    try {
+        const safeEntry = isPlainObject(entry) ? entry : {};
+        const {
+            reqModel = 'unknown',
+            targetModel = reqModel,
+            account = null,
+            status = 200,
+            durationMs = 0,
+            ttftMs = null,
+            inputTokens = 0,
+            outputTokens = 0,
+            errorType = null
+        } = safeEntry;
 
-    const inTok = Math.max(0, Number(inputTokens) || 0);
-    const outTok = Math.max(0, Number(outputTokens) || 0);
+        const inTok = Math.max(0, safeNum(inputTokens));
+        const outTok = Math.max(0, safeNum(outputTokens));
+        const statusNum = safeNum(status) || 200;
 
-    track(targetModel);
+        track(typeof targetModel === 'string' ? targetModel : String(targetModel ?? 'unknown'));
 
-    const hourData = getHourBucket();
-    hourData._tokens = hourData._tokens || { input: 0, output: 0 };
-    hourData._tokens.input += inTok;
-    hourData._tokens.output += outTok;
+        const hourData = getHourBucket();
+        const tokens = ensureCounterObject(hourData, '_tokens', { input: 0, output: 0 });
+        increment(tokens, 'input', inTok);
+        increment(tokens, 'output', outTok);
 
-    if (status >= 400) {
-        hourData._errors = hourData._errors || { '429': 0, '403': 0, '5xx': 0, other: 0 };
-        if (status === 429) hourData._errors['429']++;
-        else if (status === 403) hourData._errors['403']++;
-        else if (status >= 500) hourData._errors['5xx']++;
-        else hourData._errors.other++;
-    }
+        if (statusNum >= 400) {
+            const errors = ensureCounterObject(hourData, '_errors', { '429': 0, '403': 0, '5xx': 0, other: 0 });
+            if (statusNum === 429) increment(errors, '429');
+            else if (statusNum === 403) increment(errors, '403');
+            else if (statusNum >= 500) increment(errors, '5xx');
+            else increment(errors, 'other');
+        }
 
-    if (account) {
-        hourData._accounts = hourData._accounts || {};
-        const accStats = hourData._accounts[account] || { requests: 0, inputTokens: 0, outputTokens: 0, errors: 0 };
-        accStats.requests++;
-        accStats.inputTokens += inTok;
-        accStats.outputTokens += outTok;
-        if (status >= 400) accStats.errors++;
-        hourData._accounts[account] = accStats;
-    }
+        const accountKey = (typeof account === 'string' && account) ? account : null;
+        if (accountKey) {
+            const accounts = ensureCounterObject(hourData, '_accounts', {});
+            const accStats = ensureCounterObject(accounts, accountKey, {
+                requests: 0, inputTokens: 0, outputTokens: 0, errors: 0
+            });
+            increment(accStats, 'requests');
+            increment(accStats, 'inputTokens', inTok);
+            increment(accStats, 'outputTokens', outTok);
+            if (statusNum >= 400) increment(accStats, 'errors');
+        }
 
-    isDirty = true;
+        isDirty = true;
 
-    seqCounter++;
-    recentEvents.push({
-        seq: seqCounter,
-        ts: new Date().toISOString(),
-        reqModel,
-        targetModel,
-        account,
-        status,
-        durationMs: Math.round(durationMs),
-        ttftMs: ttftMs !== null ? Math.round(ttftMs) : null,
-        inputTokens: inTok,
-        outputTokens: outTok,
-        errorType
-    });
-    if (recentEvents.length > MAX_RECENT_EVENTS) {
-        recentEvents.shift();
+        seqCounter++;
+        recentEvents.push({
+            seq: seqCounter,
+            ts: new Date().toISOString(),
+            reqModel: typeof reqModel === 'string' ? reqModel : String(reqModel ?? 'unknown'),
+            targetModel: typeof targetModel === 'string' ? targetModel : String(targetModel ?? 'unknown'),
+            account: accountKey,
+            status: statusNum,
+            durationMs: Math.round(safeNum(durationMs)),
+            ttftMs: ttftMs !== null && ttftMs !== undefined ? Math.round(safeNum(ttftMs)) : null,
+            inputTokens: inTok,
+            outputTokens: outTok,
+            errorType: typeof errorType === 'string' ? errorType : null
+        });
+        if (recentEvents.length > MAX_RECENT_EVENTS) {
+            recentEvents.splice(0, recentEvents.length - MAX_RECENT_EVENTS);
+        }
+    } catch (err) {
+        logger.error('[UsageStats] Failed to record telemetry:', err);
     }
 }
 
 function summarizeWindow(hoursBack) {
-    const cutoff = Date.now() - hoursBack * 60 * 60 * 1000;
+    const cutoff = Date.now() - safeNum(hoursBack) * 60 * 60 * 1000;
     let totalRequests = 0;
     let inputTokens = 0;
     let outputTokens = 0;
@@ -173,36 +264,43 @@ function summarizeWindow(hoursBack) {
     const byModel = {};
     const byAccount = {};
 
+    if (!isPlainObject(history)) {
+        return { totalRequests, inputTokens, outputTokens, errors, byModel, byAccount };
+    }
+
     for (const [key, bucket] of Object.entries(history)) {
         const ts = Date.parse(key);
-        if (Number.isNaN(ts) || ts < cutoff || !bucket) continue;
+        if (Number.isNaN(ts) || ts < cutoff || !isPlainObject(bucket)) continue;
 
-        totalRequests += bucket._total || 0;
-        inputTokens += bucket._tokens?.input || 0;
-        outputTokens += bucket._tokens?.output || 0;
-
-        if (bucket._errors) {
-            errors['429'] += bucket._errors['429'] || 0;
-            errors['403'] += bucket._errors['403'] || 0;
-            errors['5xx'] += bucket._errors['5xx'] || 0;
-            errors.other += bucket._errors.other || 0;
+        totalRequests += safeNum(bucket._total);
+        if (isPlainObject(bucket._tokens)) {
+            inputTokens += safeNum(bucket._tokens.input);
+            outputTokens += safeNum(bucket._tokens.output);
         }
 
-        if (bucket._accounts) {
+        if (isPlainObject(bucket._errors)) {
+            errors['429'] += safeNum(bucket._errors['429']);
+            errors['403'] += safeNum(bucket._errors['403']);
+            errors['5xx'] += safeNum(bucket._errors['5xx']);
+            errors.other += safeNum(bucket._errors.other);
+        }
+
+        if (isPlainObject(bucket._accounts)) {
             for (const [email, a] of Object.entries(bucket._accounts)) {
+                if (!isPlainObject(a)) continue;
                 const cur = byAccount[email] || { requests: 0, inputTokens: 0, outputTokens: 0, errors: 0 };
-                cur.requests += a.requests || 0;
-                cur.inputTokens += a.inputTokens || 0;
-                cur.outputTokens += a.outputTokens || 0;
-                cur.errors += a.errors || 0;
+                cur.requests += safeNum(a.requests);
+                cur.inputTokens += safeNum(a.inputTokens);
+                cur.outputTokens += safeNum(a.outputTokens);
+                cur.errors += safeNum(a.errors);
                 byAccount[email] = cur;
             }
         }
 
         for (const [family, famObj] of Object.entries(bucket)) {
-            if (family.startsWith('_') || !famObj || typeof famObj !== 'object') continue;
+            if (family.startsWith('_') || !isPlainObject(famObj)) continue;
             for (const [shortName, cnt] of Object.entries(famObj)) {
-                if (shortName.startsWith('_') || typeof cnt !== 'number') continue;
+                if (shortName.startsWith('_') || typeof cnt !== 'number' || !Number.isFinite(cnt)) continue;
                 const fullModel = family === 'other' ? shortName : `${family}-${shortName}`;
                 byModel[fullModel] = (byModel[fullModel] || 0) + cnt;
             }
@@ -213,9 +311,11 @@ function summarizeWindow(hoursBack) {
 }
 
 function getTelemetrySnapshot(limit = 50, sinceSeq = 0) {
-    const filteredEvents = sinceSeq > 0
-        ? recentEvents.filter((e) => e.seq > sinceSeq)
-        : recentEvents.slice(-Math.max(1, Math.min(MAX_RECENT_EVENTS, limit)));
+    const safeLimit = Math.max(1, Math.min(MAX_RECENT_EVENTS, safeNum(limit) || 50));
+    const safeSince = Math.max(0, safeNum(sinceSeq));
+    const filteredEvents = safeSince > 0
+        ? recentEvents.filter((e) => e.seq > safeSince)
+        : recentEvents.slice(-safeLimit);
 
     return {
         window24h: summarizeWindow(24),
@@ -226,6 +326,8 @@ function getTelemetrySnapshot(limit = 50, sinceSeq = 0) {
 }
 
 function setupMiddleware(_app) {
+    if (middlewareInstalled) return;
+    middlewareInstalled = true;
     load();
 
     /*
@@ -243,6 +345,8 @@ function setupMiddleware(_app) {
 }
 
 function setupRoutes(app) {
+    if (!app || typeof app.get !== 'function' || routeApps.has(app)) return;
+    routeApps.add(app);
     app.get('/api/stats/history', (req, res) => {
         res.json(getHistory());
     });
@@ -255,11 +359,11 @@ function setupRoutes(app) {
 }
 
 function getHistory() {
-    const sortedKeys = Object.keys(history).sort();
+    if (!isPlainObject(history)) return {};
     const sortedData = {};
-    sortedKeys.forEach((key) => {
+    for (const key of Object.keys(history).sort()) {
         sortedData[key] = history[key];
-    });
+    }
     return sortedData;
 }
 
@@ -271,5 +375,6 @@ export default {
     getTelemetrySnapshot,
     getFamily,
     getShortName,
-    getHistory
+    getHistory,
+    sanitizeUsageHistory
 };

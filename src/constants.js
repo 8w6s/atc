@@ -5,7 +5,7 @@
 
 import { homedir, platform, arch } from 'os';
 import { join } from 'path';
-import { config } from './config.js';
+import { config, onConfigReload } from './config.js';
 import { generateSmartUserAgent } from './utils/version-detector.js';
 import { getRegisteredModel } from './cloudcode/model-registry.js';
 
@@ -117,17 +117,25 @@ export const LOAD_CODE_ASSIST_HEADERS = ANTIGRAVITY_HEADERS;
 // Default project ID if none can be discovered
 export const DEFAULT_PROJECT_ID = 'rising-fact-p41fc';
 
-// Configurable constants - values from config.json take precedence
-export const TOKEN_REFRESH_INTERVAL_MS = config?.tokenCacheTtlMs || (5 * 60 * 1000); // From config or 5 minutes
-export const REQUEST_BODY_LIMIT = config?.requestBodyLimit || '50mb';
+/*
+ * Config-derived constants. These are `let` live bindings recomputed by
+ * refreshConstants() whenever the config is loaded/saved (registered via
+ * onConfigReload below), so editing config.json + reload takes effect
+ * without a restart for code that reads the imported binding at use time.
+ * (Code that copies a value into its own const at module init will still
+ * hold the old value.)
+ *
+ * Validation: a configured 0 is honored where it is meaningful
+ * (maxRetries, cooldowns, delays, ...). Negative, NaN, infinite or
+ * non-number values fall back to the defaults from config.js.
+ */
+export let TOKEN_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
+export let REQUEST_BODY_LIMIT = '50mb';
 export const ANTIGRAVITY_AUTH_PORT = 9092;
-export const DEFAULT_PORT = config?.port || 43128;
+export let DEFAULT_PORT = 43128;
 
 // Multi-account configuration
-export const ACCOUNT_CONFIG_PATH = config?.accountConfigPath || join(
-    homedir(),
-    '.config/atc/accounts.json'
-);
+export let ACCOUNT_CONFIG_PATH = join(homedir(), '.config/atc/accounts.json');
 
 // Usage history persistence path
 export const USAGE_HISTORY_PATH = join(
@@ -139,27 +147,65 @@ export const USAGE_HISTORY_PATH = join(
 // Uses platform-specific path detection
 export const ANTIGRAVITY_DB_PATH = getAntigravityDbPath();
 
-export const DEFAULT_COOLDOWN_MS = config?.defaultCooldownMs || (10 * 1000); // From config or 10 seconds
-export const MAX_RETRIES = config?.maxRetries || 5; // From config or 5
+export let DEFAULT_COOLDOWN_MS = 10 * 1000;
+export let MAX_RETRIES = 2; // matches config.js default maxRetries
 export const MAX_EMPTY_RESPONSE_RETRIES = 2; // Max retries for empty API responses (from upstream)
-export const MAX_ACCOUNTS = config?.maxAccounts || 10; // From config or 10
+export let MAX_ACCOUNTS = 10;
 
 // Rate limit wait thresholds
-export const MAX_WAIT_BEFORE_ERROR_MS = config?.maxWaitBeforeErrorMs || 120000; // From config or 2 minutes
+export let MAX_WAIT_BEFORE_ERROR_MS = 90000; // matches config.js default
 
 // Retry deduplication - prevents thundering herd on concurrent rate limits
-export const RATE_LIMIT_DEDUP_WINDOW_MS = config?.rateLimitDedupWindowMs || 2000; // 2 seconds
-export const RATE_LIMIT_STATE_RESET_MS = config?.rateLimitStateResetMs || 120000; // 2 minutes - reset consecutive429 after inactivity
-export const FIRST_RETRY_DELAY_MS = config?.firstRetryDelayMs || 1000; // Quick 1s retry on first 429
-export const SWITCH_ACCOUNT_DELAY_MS = config?.switchAccountDelayMs || 5000; // Delay before switching accounts
+export let RATE_LIMIT_DEDUP_WINDOW_MS = 2000; // 2 seconds
+export let RATE_LIMIT_STATE_RESET_MS = 120000; // 2 minutes - reset consecutive429 after inactivity
+export let FIRST_RETRY_DELAY_MS = 1000; // Quick 1s retry on first 429
+export let SWITCH_ACCOUNT_DELAY_MS = 5000; // Delay before switching accounts
 
 // Consecutive failure tracking - extended cooldown after repeated failures
-export const MAX_CONSECUTIVE_FAILURES = config?.maxConsecutiveFailures || 3;
-export const EXTENDED_COOLDOWN_MS = config?.extendedCooldownMs || 60000; // 1 minute
+export let MAX_CONSECUTIVE_FAILURES = 3;
+export let EXTENDED_COOLDOWN_MS = 60000; // 1 minute
 
 // Capacity exhaustion - progressive backoff tiers for model capacity issues
-export const CAPACITY_BACKOFF_TIERS_MS = config?.capacityBackoffTiersMs || [5000, 10000, 20000, 30000, 60000];
-export const MAX_CAPACITY_RETRIES = config?.maxCapacityRetries || 5;
+export let CAPACITY_BACKOFF_TIERS_MS = [5000, 10000, 20000, 30000, 60000];
+export let MAX_CAPACITY_RETRIES = 2; // matches config.js default
+
+/** Finite number >= min (0 allowed), optionally floored; else fallback. */
+function numOr(value, fallback, { min = 0, integer = false } = {}) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < min) return fallback;
+    return integer ? Math.floor(value) : value;
+}
+
+/** Recompute every config-derived constant from the current config. */
+export function refreshConstants() {
+    TOKEN_REFRESH_INTERVAL_MS = numOr(config?.tokenCacheTtlMs ?? undefined, 5 * 60 * 1000);
+    REQUEST_BODY_LIMIT = (typeof config?.requestBodyLimit === 'string' && config.requestBodyLimit.trim())
+        ? config.requestBodyLimit
+        : numOr(config?.requestBodyLimit ?? undefined, '50mb', { min: 1 });
+    const port = numOr(config?.port ?? undefined, 43128, { min: 1, integer: true });
+    DEFAULT_PORT = port <= 65535 ? port : 43128;
+    ACCOUNT_CONFIG_PATH = (typeof config?.accountConfigPath === 'string' && config.accountConfigPath.trim())
+        ? config.accountConfigPath
+        : join(homedir(), '.config/atc/accounts.json');
+    DEFAULT_COOLDOWN_MS = numOr(config?.defaultCooldownMs ?? undefined, 10000);
+    MAX_RETRIES = numOr(config?.maxRetries ?? undefined, 2, { integer: true });
+    MAX_ACCOUNTS = numOr(config?.maxAccounts ?? undefined, 10, { integer: true });
+    MAX_WAIT_BEFORE_ERROR_MS = numOr(config?.maxWaitBeforeErrorMs ?? undefined, 90000);
+    RATE_LIMIT_DEDUP_WINDOW_MS = numOr(config?.rateLimitDedupWindowMs ?? undefined, 2000);
+    RATE_LIMIT_STATE_RESET_MS = numOr(config?.rateLimitStateResetMs ?? undefined, 120000);
+    FIRST_RETRY_DELAY_MS = numOr(config?.firstRetryDelayMs ?? undefined, 1000);
+    SWITCH_ACCOUNT_DELAY_MS = numOr(config?.switchAccountDelayMs ?? undefined, 5000);
+    MAX_CONSECUTIVE_FAILURES = numOr(config?.maxConsecutiveFailures ?? undefined, 3, { integer: true });
+    EXTENDED_COOLDOWN_MS = numOr(config?.extendedCooldownMs ?? undefined, 60000);
+    const tiers = config?.capacityBackoffTiersMs;
+    CAPACITY_BACKOFF_TIERS_MS = (Array.isArray(tiers) && tiers.length > 0 &&
+        tiers.every(t => typeof t === 'number' && Number.isFinite(t) && t >= 0))
+        ? [...tiers]
+        : [5000, 10000, 20000, 30000, 60000];
+    MAX_CAPACITY_RETRIES = numOr(config?.maxCapacityRetries ?? undefined, 2, { integer: true });
+}
+
+refreshConstants();
+onConfigReload(refreshConstants);
 
 // Smart backoff by error type
 export const BACKOFF_BY_ERROR_TYPE = {
@@ -501,25 +547,27 @@ export default {
     ONBOARD_USER_ENDPOINTS,
     LOAD_CODE_ASSIST_HEADERS,
     DEFAULT_PROJECT_ID,
-    TOKEN_REFRESH_INTERVAL_MS,
-    REQUEST_BODY_LIMIT,
+    // Getters so the default export also reflects refreshConstants().
+    get TOKEN_REFRESH_INTERVAL_MS() { return TOKEN_REFRESH_INTERVAL_MS; },
+    get REQUEST_BODY_LIMIT() { return REQUEST_BODY_LIMIT; },
     ANTIGRAVITY_AUTH_PORT,
-    DEFAULT_PORT,
-    ACCOUNT_CONFIG_PATH,
+    get DEFAULT_PORT() { return DEFAULT_PORT; },
+    get ACCOUNT_CONFIG_PATH() { return ACCOUNT_CONFIG_PATH; },
     ANTIGRAVITY_DB_PATH,
-    DEFAULT_COOLDOWN_MS,
-    MAX_RETRIES,
+    get DEFAULT_COOLDOWN_MS() { return DEFAULT_COOLDOWN_MS; },
+    get MAX_RETRIES() { return MAX_RETRIES; },
     MAX_EMPTY_RESPONSE_RETRIES,
-    MAX_ACCOUNTS,
-    MAX_WAIT_BEFORE_ERROR_MS,
-    RATE_LIMIT_DEDUP_WINDOW_MS,
-    RATE_LIMIT_STATE_RESET_MS,
-    FIRST_RETRY_DELAY_MS,
-    SWITCH_ACCOUNT_DELAY_MS,
-    MAX_CONSECUTIVE_FAILURES,
-    EXTENDED_COOLDOWN_MS,
-    CAPACITY_BACKOFF_TIERS_MS,
-    MAX_CAPACITY_RETRIES,
+    get MAX_ACCOUNTS() { return MAX_ACCOUNTS; },
+    get MAX_WAIT_BEFORE_ERROR_MS() { return MAX_WAIT_BEFORE_ERROR_MS; },
+    get RATE_LIMIT_DEDUP_WINDOW_MS() { return RATE_LIMIT_DEDUP_WINDOW_MS; },
+    get RATE_LIMIT_STATE_RESET_MS() { return RATE_LIMIT_STATE_RESET_MS; },
+    get FIRST_RETRY_DELAY_MS() { return FIRST_RETRY_DELAY_MS; },
+    get SWITCH_ACCOUNT_DELAY_MS() { return SWITCH_ACCOUNT_DELAY_MS; },
+    get MAX_CONSECUTIVE_FAILURES() { return MAX_CONSECUTIVE_FAILURES; },
+    get EXTENDED_COOLDOWN_MS() { return EXTENDED_COOLDOWN_MS; },
+    get CAPACITY_BACKOFF_TIERS_MS() { return CAPACITY_BACKOFF_TIERS_MS; },
+    get MAX_CAPACITY_RETRIES() { return MAX_CAPACITY_RETRIES; },
+    refreshConstants,
     BACKOFF_BY_ERROR_TYPE,
     QUOTA_EXHAUSTED_BACKOFF_TIERS_MS,
     MIN_BACKOFF_MS,

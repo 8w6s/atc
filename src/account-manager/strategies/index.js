@@ -19,7 +19,8 @@ import {
     CustomStrategy,
     normalizeCustomProfile,
     evaluateCustomProfileRisk,
-    slugifyProfileId
+    slugifyProfileId,
+    resolveCustomProfileIds
 } from './custom-strategy.js';
 import { config as globalConfig } from '../../config.js';
 import { logger } from '../../utils/logger.js';
@@ -32,16 +33,44 @@ import {
 export const STRATEGY_NAMES = SELECTION_STRATEGIES;
 export const DEFAULT_STRATEGY = DEFAULT_SELECTION_STRATEGY;
 
+/**
+ * All custom profiles with collision-free ids (see resolveCustomProfileIds).
+ * Dashboard/CLI code that lists or persists profiles should use these ids
+ * for `custom:<id>` strategy names; plain slugs are not unique.
+ */
+export function listCustomProfiles(customModesList = null) {
+    const list = Array.isArray(customModesList)
+        ? customModesList
+        : (Array.isArray(globalConfig?.customModes) ? globalConfig.customModes : []);
+    const ids = resolveCustomProfileIds(list);
+    return list.map((profile, i) => normalizeCustomProfile(profile, ids[i]));
+}
+
 export function findCustomProfile(strategyName, customModesList = null) {
     if (!strategyName || typeof strategyName !== 'string') return null;
     const lower = strategyName.toLowerCase();
     if (!lower.startsWith('custom:')) return null;
-    const targetId = slugifyProfileId(lower.slice('custom:'.length));
+    const target = lower.slice('custom:'.length).trim();
     const list = Array.isArray(customModesList)
         ? customModesList
         : (Array.isArray(globalConfig?.customModes) ? globalConfig.customModes : []);
-    const found = list.find((p) => slugifyProfileId(p?.id || p?.name) === targetId);
-    return found ? normalizeCustomProfile(found) : null;
+    const profiles = listCustomProfiles(list);
+
+    // Exact match on the collision-free id selects exactly one profile,
+    // even when several profiles share a base slug.
+    const exact = profiles.find((p) => p.id === target);
+    if (exact) return exact;
+
+    // Back-compat: a stored plain slug. Unambiguous slugs resolve as
+    // before; an ambiguous slug (colliding profiles saved before unique
+    // ids existed) resolves to the first match, as it historically did,
+    // but is logged so the collision is visible instead of silent.
+    const targetSlug = slugifyProfileId(target);
+    const matches = profiles.filter((p, i) => slugifyProfileId(list[i]?.id || list[i]?.name) === targetSlug);
+    if (matches.length > 1) {
+        logger.warn(`[Strategy] Custom profile id "${target}" is ambiguous (${matches.map(m => m.id).join(', ')}); using ${matches[0].id}. Re-save the profile to store its unique id.`);
+    }
+    return matches[0] || null;
 }
 
 /**
@@ -161,6 +190,7 @@ export {
     normalizeCustomProfile,
     evaluateCustomProfileRisk,
     slugifyProfileId,
+    resolveCustomProfileIds,
     CUSTOM_BASE_CORES,
     CUSTOM_CANDIDATE_ORDERS,
     CUSTOM_UNAVAILABLE_POLICIES

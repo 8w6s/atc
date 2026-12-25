@@ -23,6 +23,28 @@ const COLORS = {
     GRAY: '\x1b[90m'
 };
 
+/**
+ * Redact credentials that commonly leak into log lines: URL userinfo
+ * (http://user:pass@host), Authorization / Proxy-Authorization headers,
+ * bearer tokens, and key=value / "key":"value" secret fields.
+ * Applied to every formatted log message before printing or storing history.
+ */
+export function redactSecrets(text) {
+    let out = String(text ?? '');
+    // URL userinfo: scheme://user:password@host -> scheme://user:***@host
+    out = out.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s/:@]+):([^\s/@]+)@/g, '$1:***@');
+    // Authorization headers (Basic/Bearer/anything)
+    out = out.replace(/\b((?:proxy-)?authorization\s*[:=]\s*)(?:basic|bearer|digest|token)?\s*[^\s,;]+/gi, '$1***');
+    // Standalone bearer tokens
+    out = out.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/g, 'Bearer ***');
+    // JSON-ish or key=value secret fields
+    out = out.replace(
+        /((?:"|')?(?:api[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|password|passwd|secret)(?:"|')?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}]+)/gi,
+        '$1***'
+    );
+    return out;
+}
+
 class Logger extends EventEmitter {
     constructor() {
         super();
@@ -66,8 +88,9 @@ class Logger extends EventEmitter {
         const timestamp = `${COLORS.GRAY}[${timestampStr}]${COLORS.RESET}`;
         const levelTag = `${color}[${level}]${COLORS.RESET}`;
 
-        // Format the message with args similar to console.log
-        const formattedMessage = util.format(message, ...args);
+        // Format the message with args similar to console.log, then redact
+        // any credentials before it reaches the terminal or log history.
+        const formattedMessage = redactSecrets(util.format(message, ...args));
 
         console.log(`${timestamp} ${levelTag} ${formattedMessage}`);
 
@@ -127,7 +150,7 @@ class Logger extends EventEmitter {
      * Direct log (for raw output usually) - proxied to console.log but can be enhanced
      */
     log(message, ...args) {
-        console.log(message, ...args);
+        console.log(redactSecrets(util.format(message, ...args)));
     }
 
     /**

@@ -1,4 +1,4 @@
-import { BaseStrategy } from './base-strategy.js';
+import { BaseStrategy, clampIndex } from './base-strategy.js';
 import { MAX_WAIT_BEFORE_ERROR_MS } from '../../constants.js';
 
 /*
@@ -17,7 +17,7 @@ export class LockedStrategy extends BaseStrategy {
             return { account: null, index: currentIndex, waitMs: 0 };
         }
 
-        const idx = currentIndex >= accounts.length ? 0 : currentIndex;
+        const idx = clampIndex(currentIndex, accounts.length);
         const locked = accounts[idx];
         if (!locked) {
             return { account: null, index: idx, waitMs: 0 };
@@ -30,8 +30,12 @@ export class LockedStrategy extends BaseStrategy {
         }
 
         const limit = modelId ? locked.modelRateLimits?.[modelId] : null;
-        if (!locked.isInvalid && locked.enabled !== false && limit?.isRateLimited && limit.resetTime) {
-            const waitMs = limit.resetTime - Date.now();
+        const cooldownWaitMs = (typeof locked.coolingDownUntil === 'number' && Number.isFinite(locked.coolingDownUntil))
+            ? locked.coolingDownUntil - Date.now()
+            : 0;
+        if (!locked.isInvalid && locked.enabled !== false
+            && ((limit?.isRateLimited && limit.resetTime) || cooldownWaitMs > 0)) {
+            const waitMs = Math.max(limit?.resetTime ? limit.resetTime - Date.now() : 0, cooldownWaitMs);
             if (waitMs > 0 && waitMs <= MAX_WAIT_BEFORE_ERROR_MS) {
                 return { account: null, index: idx, waitMs };
             }
