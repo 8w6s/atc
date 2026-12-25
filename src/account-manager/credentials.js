@@ -97,6 +97,7 @@ export async function getTokenForAccount(account, tokenCache, onInvalid, onSave)
 
     if (account.source === 'oauth' && account.refreshToken) {
         // OAuth account - use refresh token to get new access token
+        let shouldSaveClearedInvalid = false;
         try {
             const tokens = await refreshAccessToken(account.refreshToken);
             token = tokens.accessToken;
@@ -104,7 +105,7 @@ export async function getTokenForAccount(account, tokenCache, onInvalid, onSave)
             if (account.isInvalid) {
                 account.isInvalid = false;
                 account.invalidReason = null;
-                if (onSave) await onSave();
+                shouldSaveClearedInvalid = true;
             }
             logger.success(`[AccountManager] Refreshed OAuth token for: ${account.email}`);
         } catch (error) {
@@ -120,13 +121,22 @@ export async function getTokenForAccount(account, tokenCache, onInvalid, onSave)
             if (onInvalid) onInvalid(account.email, error.message);
             throw new Error(`AUTH_INVALID: ${account.email}: ${error.message}`);
         }
+        if (shouldSaveClearedInvalid && onSave) {
+            try {
+                await onSave();
+            } catch (saveError) {
+                logger.warn(`[AccountManager] Refreshed token for ${account.email} but failed to persist account state: ${saveError.message}`);
+            }
+        }
     } else if (account.source === 'manual' && account.apiKey) {
         token = account.apiKey;
-    } else {
+    } else if (account.source === 'database') {
         // Extract from database
         const dbPath = account.dbPath || ANTIGRAVITY_DB_PATH;
         const authData = getAuthStatus(dbPath);
         token = authData.apiKey;
+    } else {
+        throw new Error(`Invalid or incomplete credential source for ${account.email}: ${account.source}`);
     }
 
     // Cache the token
@@ -226,7 +236,9 @@ export async function getProjectForAccount(account, token, projectCache, onSave 
         }
     }
 
-    projectCache.set(account.email, project);
+    if (project && project !== DEFAULT_PROJECT_ID) {
+        projectCache.set(account.email, project);
+    }
     return project;
 }
 
@@ -341,7 +353,7 @@ function extractSubscriptionFromResponse(data) {
     if (!data) return null;
 
     // Priority: paidTier > currentTier (consistent with model-api.js)
-    let tier = 'free';
+    let tier = 'unknown';
     let cloudProject = null;
 
     if (data.paidTier?.id) {

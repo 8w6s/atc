@@ -77,13 +77,40 @@ async function ensureInitialized() {
 }
 
 // Middleware
-app.use(cors());
+const allowedCorsOrigins = (process.env.ATC_CORS_ORIGINS || '')
+    .split(',')
+    .map(o => o.trim())
+    .filter(Boolean);
+app.use(cors({
+    origin(origin, callback) {
+        if (!origin) return callback(null, true);
+        if (allowedCorsOrigins.length > 0) {
+            return callback(null, allowedCorsOrigins.includes(origin));
+        }
+        try {
+            const { hostname } = new URL(origin);
+            return callback(null, hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1');
+        } catch {
+            return callback(null, false);
+        }
+    }
+}));
 app.use(express.json({ limit: REQUEST_BODY_LIMIT }));
 
 // API Key authentication middleware for /v1/* endpoints
 app.use('/v1', (req, res, next) => {
-    // Skip validation if apiKey is not configured
+    // Skip validation only outside production or when explicitly opted out
     if (!config.apiKey) {
+        if (process.env.NODE_ENV === 'production' && process.env.ATC_ALLOW_NO_API_KEY !== 'true') {
+            logger.warn(`[API] Rejected request from ${req.ip}: apiKey is not configured in production`);
+            return res.status(401).json({
+                type: 'error',
+                error: {
+                    type: 'authentication_error',
+                    message: 'Server API key is not configured'
+                }
+            });
+        }
         return next();
     }
 
@@ -119,21 +146,35 @@ function isLoopbackRequest(req) {
     return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
 
-function requireLocalControl(req, res, next) {
-    if (isLoopbackRequest(req)) return next();
+function isAuthorizedControlRequest(req) {
+    if (isLoopbackRequest(req)) return true;
     if (config.apiKey) {
         const authHeader = req.headers['authorization'];
         const xApiKey = req.headers['x-api-key'];
         const provided = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : xApiKey;
-        if (provided === config.apiKey) return next();
+        if (provided === config.apiKey) return true;
     }
+    return false;
+}
+
+function requireLocalControl(req, res, next) {
+    if (isAuthorizedControlRequest(req)) return next();
     return res.status(403).json({
         type: 'error',
         error: { type: 'permission_error', message: 'Control endpoints are restricted to local loopback.' }
     });
 }
 
-app.use(['/api/shutdown', '/reload', '/api/accounts/reload', '/account-limits', '/api/telemetry', '/api/stats'], requireLocalControl);
+app.use([
+    '/api/shutdown',
+    '/reload',
+    '/api/accounts/reload',
+    '/account-limits',
+    '/api/telemetry',
+    '/api/stats',
+    '/refresh-token',
+    '/test/clear-signature-cache'
+], requireLocalControl);
 
 /**
  * Silent handler for Claude Code CLI root POST requests
@@ -256,6 +297,9 @@ app.post('/', (req, res) => {
  * Used for testing cold cache scenarios in cross-model tests
  */
 app.post('/test/clear-signature-cache', (req, res) => {
+    if (process.env.NODE_ENV === 'production') {
+        return res.status(404).json({ status: 'error', error: 'Not found' });
+    }
     clearThinkingSignatureCache();
     logger.debug('[Test] Cleared thinking signature cache');
     res.json({ success: true, message: 'Thinking signature cache cleared' });
@@ -319,6 +363,9 @@ let accountLimitsInFlight = null;
  */
 app.get('/health', async (req, res) => {
     try {
+        if (!isAuthorizedControlRequest(req)) {
+            return res.json({ status: 'ok', timestamp: new Date().toISOString() });
+        }
         await ensureInitialized();
         const start = Date.now();
         const liveProbe = req.query.refresh === 'true';
@@ -808,11 +855,10 @@ app.post('/refresh-token', async (req, res) => {
         accountManager.clearTokenCache();
         accountManager.clearProjectCache();
         // Force refresh default token
-        const token = await forceRefresh();
+        await forceRefresh();
         res.json({
             status: 'ok',
-            message: 'Token caches cleared and refreshed',
-            tokenPrefix: token.substring(0, 10) + '...'
+            message: 'Token caches cleared and refreshed'
         });
     } catch (error) {
         res.status(500).json({

@@ -45,6 +45,11 @@ export function getDefaultTierId(allowedTiers) {
  * @returns {Promise<string|null>} Managed project ID or null if failed
  */
 export async function onboardUser(token, tierId, projectId = undefined, maxAttempts = 10, delayMs = 5000) {
+    if (!tierId || typeof tierId !== 'string') {
+        logger.warn('[Onboarding] Missing or invalid tierId, skipping onboarding');
+        return null;
+    }
+
     const metadata = { ...CLIENT_METADATA };
 
     if (projectId) {
@@ -77,6 +82,13 @@ export async function onboardUser(token, tierId, projectId = undefined, maxAttem
                 if (!response.ok) {
                     const errorText = await response.text();
                     logger.warn(`[Onboarding] onboardUser failed at ${endpoint}: ${response.status} - ${errorText}`);
+                    if (response.status === 400 || response.status === 401 || response.status === 403) {
+                        return null;
+                    }
+                    if ((response.status === 429 || response.status >= 500) && attempt < maxAttempts - 1) {
+                        await sleep(Math.min(delayMs * (attempt + 1), 15000));
+                        continue;
+                    }
                     break; // Try next endpoint
                 }
 
@@ -88,8 +100,9 @@ export async function onboardUser(token, tierId, projectId = undefined, maxAttem
                 if (data.done && managedProjectId) {
                     return managedProjectId;
                 }
-                if (data.done && projectId) {
-                    return projectId;
+                if (data.done && !managedProjectId) {
+                    logger.warn('[Onboarding] onboardUser completed without managed project ID');
+                    return null;
                 }
 
                 // Not done yet, wait and retry

@@ -23,7 +23,19 @@ import { onboardUser, getDefaultTierId } from '../account-manager/onboarding.js'
 /**
  * Render modern dark-themed OAuth result page
  */
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 function renderAuthHtml({ success, title, subtitle, hint }) {
+    const safeTitle = escapeHtml(title);
+    const safeSubtitle = escapeHtml(subtitle);
+    const safeHint = escapeHtml(hint);
     const accentColor = success ? '#10b981' : '#ef4444';
     const accentBg = success ? 'rgba(16, 185, 129, 0.12)' : 'rgba(239, 68, 68, 0.12)';
     const iconSvg = success
@@ -35,7 +47,7 @@ function renderAuthHtml({ success, title, subtitle, hint }) {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${title} · atc</title>
+    <title>${safeTitle} · atc</title>
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; }
         body {
@@ -155,10 +167,10 @@ function renderAuthHtml({ success, title, subtitle, hint }) {
             <span class="badge-dot"></span>
             atc · antigravity to claude
         </div>
-        <h1>${title}</h1>
-        <p class="subtitle">${subtitle}</p>
+        <h1>${safeTitle}</h1>
+        <p class="subtitle">${safeSubtitle}</p>
         <div class="divider"></div>
-        <p class="hint">${hint}</p>
+        <p class="hint">${safeHint}</p>
         <button class="btn" onclick="attemptCloseOrRedirect()">Close Window</button>
         ${success ? '<p class="footer-note" id="timer">Closing tab in 5 seconds...</p>' : ''}
     </div>
@@ -361,7 +373,7 @@ export function startCallbackServer(expectedState, timeoutMs = 120000) {
     let timeoutId = null;
     let isAborted = false;
     let actualPort = OAUTH_CONFIG.callbackPort;
-    const host = process.env.HOST || '0.0.0.0';
+    const host = process.env.ATC_OAUTH_HOST || '127.0.0.1';
 
     const promise = new Promise(async (resolve, reject) => {
         // Build list of ports to try: primary + fallbacks
@@ -523,7 +535,7 @@ Option 4: Exclude port from reservation (run as Administrator)
  * @param {string} verifier - PKCE code verifier
  * @returns {Promise<{accessToken: string, refreshToken: string, expiresIn: number}>} OAuth tokens
  */
-export async function exchangeCode(code, verifier) {
+export async function exchangeCode(code, verifier, customRedirectUri = null) {
     if (!OAUTH_CONFIG.clientId || !OAUTH_CONFIG.clientSecret) {
         throw new Error('Google OAuth credentials not configured in ~/.config/atc/config.json.');
     }
@@ -539,7 +551,7 @@ export async function exchangeCode(code, verifier) {
             code: code,
             code_verifier: verifier,
             grant_type: 'authorization_code',
-            redirect_uri: OAUTH_REDIRECT_URI
+            redirect_uri: customRedirectUri || OAUTH_REDIRECT_URI
         })
     });
 
