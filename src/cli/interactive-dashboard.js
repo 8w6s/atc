@@ -1001,6 +1001,7 @@ export async function runInteractiveDashboard(options = {}) {
                     loginTimeoutSec: config?.loginTimeoutSec || 120,
                     debugMode: !!config?.debug,
                     cloakMode: ['strip','neutral','none','legacy'].includes(config?.cloakMode) ? config.cloakMode : 'strip',
+                    searchBackend: ['grounding','obscura','off'].includes(config?.searchBackend) ? config.searchBackend : 'grounding',
                     thinkingCap: config?.thinkingBudgetCap ?? 0,
                     autoReloadSec: config?.dashboardAutoReloadSec ?? 10,
 
@@ -1254,6 +1255,16 @@ export async function runInteractiveDashboard(options = {}) {
                         ],
                         guide: 'strip is safest',
                         desc: 'systemInstruction identity sent upstream. strip matches the official client; neutral/none may trigger opaque 429s'
+                    },
+                    {
+                        tab: 'claude', key: 'searchBackend', label: 'Web Search Backend', type: 'enum',
+                        choices: [
+                            { val: 'grounding', label: 'grounding (Google)' },
+                            { val: 'obscura', label: 'obscura (local browser)' },
+                            { val: 'off', label: 'off' }
+                        ],
+                        guide: 'grounding needs no install',
+                        desc: 'How the web_search tool runs. grounding: Google Search grounding. obscura: ATC searches itself via the local Obscura headless browser and injects raw sources'
                     },
                     {
                         tab: 'claude', key: 'thinkingCap', label: 'Thinking Budget Cap', type: 'num', unit: 'tok',
@@ -1576,6 +1587,7 @@ export async function runInteractiveDashboard(options = {}) {
                         loginTimeoutSec: state.loginTimeoutSec,
                         debug: state.debugMode,
                         cloakMode: state.cloakMode,
+                        searchBackend: state.searchBackend,
                         thinkingBudgetCap: state.thinkingCap,
                         dashboardAutoReloadSec: state.autoReloadSec
                     });

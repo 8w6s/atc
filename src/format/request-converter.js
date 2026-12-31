@@ -295,7 +295,7 @@ export function convertAnthropicToGoogle(anthropicRequest) {
 
         googleRequest.tools = [];
         if (functionDeclarations.length) googleRequest.tools.push({ functionDeclarations });
-        if (wantsSearch) googleRequest.tools.push({ googleSearch: {} });
+        if (wantsSearch && (config?.searchBackend || 'grounding') === 'grounding') googleRequest.tools.push({ googleSearch: {} });
         logger.debug(`[RequestConverter] Tools: ${JSON.stringify(googleRequest.tools).substring(0, 300)}`);
 
         // For Claude models, set functionCallingConfig.mode = "VALIDATED"

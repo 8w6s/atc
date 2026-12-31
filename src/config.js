@@ -63,6 +63,7 @@ const DEFAULT_CONFIG = {
     pacerJitterPct: 30, // Random jitter percentage (0-80%) applied around pacerDelayMs
     keepAliveIdleSec: 30, // Per-account HTTP/1.1 keep-alive idle socket timeout in seconds
     sanitizeClientPrompts: true, // Strip third-party SDK billing/identity markers from system prompts
+    searchBackend: 'grounding', // web_search server tool: 'grounding' (Google) | 'obscura' (local headless browser) | 'off'
     cloakMode: 'strip', // systemInstruction sent upstream: 'strip' (Antigravity identity only) | 'neutral' | 'none' | 'legacy'; caller's prompt always rides in the first user turn
     pauseOnVerifyReq: true, // Hold routing to accounts with pending 403 VALIDATION_REQUIRED link
     thinkingBudgetCap: 0, // Max thinking tokens per request (0 = no cap beyond effort scaling)
