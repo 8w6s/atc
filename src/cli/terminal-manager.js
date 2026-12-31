@@ -781,7 +781,12 @@ export async function showBackendModels(target = null, { refresh = false } = {})
         const project = await getProjectForAccount(bestAcc, token, new Map());
         const raw = await fetchAvailableModels(token, project);
         const models = raw.models || {};
-        const entries = Object.entries(models);
+        // Google returns the catalog in arbitrary order; sort by family
+        // (claude, gemini, then the rest) and natural name order inside.
+        const familyRank = (id) => id.startsWith('claude') ? 0 : id.startsWith('gemini') ? 1 : 2;
+        const entries = Object.entries(models).sort(([a], [b]) =>
+            familyRank(a) - familyRank(b) ||
+            a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
 
         if (entries.length === 0) {
             console.log(`\n${c.yellow}No models returned from Antigravity backend API.${c.reset}\n`);
