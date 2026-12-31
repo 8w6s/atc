@@ -437,7 +437,8 @@ export async function isValidModel(modelId, token, projectId = null, accountKey 
 export async function fetchQuotaSummary(token, projectId = null, accountKey = null) {
     const headers = { ...ANTIGRAVITY_HEADERS, 'Authorization': `Bearer ${token}` };
     const body = projectId ? { project: projectId } : {};
-    for (const endpoint of ANTIGRAVITY_ENDPOINT_FALLBACKS) {
+    const endpoints = ['https://daily-cloudcode-pa.sandbox.googleapis.com', ...ANTIGRAVITY_ENDPOINT_FALLBACKS];
+    for (const endpoint of endpoints) {
         try {
             const response = await throttledFetch(`${endpoint}/v1internal:retrieveUserQuotaSummary`, {
                 method: 'POST', headers, body: JSON.stringify(body), accountKey
