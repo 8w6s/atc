@@ -4,7 +4,7 @@ import { buildCloudCodeRequest } from '../src/cloudcode/request-builder.js';
 import { convertAnthropicToGoogle } from '../src/format/request-converter.js';
 import { cleanSchema, assertToolSchemaDepth, MAX_TOOL_SCHEMA_DEPTH } from '../src/format/schema-sanitizer.js';
 import { scrubClientIdentity } from '../src/format/client-identity.js';
-import { OAUTH_CONFIG, LOAD_CODE_ASSIST_ENDPOINTS, ANTIGRAVITY_SYSTEM_INSTRUCTION } from '../src/constants.js';
+import { LOAD_CODE_ASSIST_ENDPOINTS, ANTIGRAVITY_SYSTEM_INSTRUCTION } from '../src/constants.js';
 import { resolveUserAgentVersion } from '../src/utils/version-detector.js';
 
 const CLAUDE_CODE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude.\nFollow the security testing policy.";
@@ -126,6 +126,11 @@ test('compat - tool schema depth cap rejects pathological nesting', () => {
         { name: 'ok', input_schema: { type: 'object', properties: { x: { type: 'array', items: { type: 'string' } } } } }
     ]));
     assert.doesNotThrow(() => assertToolSchemaDepth(undefined));
+});
+
+test('compat - loadCodeAssist tries prod before daily', () => {
+    assert.match(LOAD_CODE_ASSIST_ENDPOINTS[0], /^https:\/\/cloudcode-pa\./);
+    assert.match(LOAD_CODE_ASSIST_ENDPOINTS[1], /^https:\/\/daily-cloudcode-pa\./);
 });
 
 test('compat - fallback User-Agent version is current', () => {

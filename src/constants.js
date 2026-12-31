@@ -105,7 +105,12 @@ export const ANTIGRAVITY_HEADERS = {
     'Content-Type': 'application/json'
 };
 
-export const LOAD_CODE_ASSIST_ENDPOINTS = ANTIGRAVITY_ENDPOINT_FALLBACKS;
+// Endpoint order for loadCodeAssist (prod first): prod works better for
+// fresh/unprovisioned accounts, which is exactly when project discovery runs.
+export const LOAD_CODE_ASSIST_ENDPOINTS = [
+    ANTIGRAVITY_ENDPOINT_PROD,
+    ANTIGRAVITY_ENDPOINT_DAILY
+];
 
 // Endpoint order for onboardUser (same as generateContent fallbacks)
 export const ONBOARD_USER_ENDPOINTS = ANTIGRAVITY_ENDPOINT_FALLBACKS;
