@@ -1,0 +1,138 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { buildCloudCodeRequest } from '../src/cloudcode/request-builder.js';
+import { convertAnthropicToGoogle } from '../src/format/request-converter.js';
+import { cleanSchema, assertToolSchemaDepth, MAX_TOOL_SCHEMA_DEPTH } from '../src/format/schema-sanitizer.js';
+import { scrubClientIdentity } from '../src/format/client-identity.js';
+import { LOAD_CODE_ASSIST_ENDPOINTS, ANTIGRAVITY_SYSTEM_INSTRUCTION } from '../src/constants.js';
+import { resolveUserAgentVersion } from '../src/utils/version-detector.js';
+
+const CLAUDE_CODE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude.\nFollow the security testing policy.";
+
+test('compat - caller system prompt rides in first user turn, not systemInstruction', () => {
+    const payload = buildCloudCodeRequest({
+        model: 'gemini-3.8-flash-high',
+        max_tokens: 1024,
+        system: [{ type: 'text', text: CLAUDE_CODE_SYSTEM }],
+        messages: [{ role: 'user', content: 'hi' }]
+    }, 'proj', 'a@b.c');
+
+    // systemInstruction carries only the Antigravity identity (cloak 'strip')
+    assert.equal(payload.request.systemInstruction.parts.length, 1);
+    assert.equal(payload.request.systemInstruction.parts[0].text, ANTIGRAVITY_SYSTEM_INSTRUCTION);
+
+    // Caller prompt is prepended to the first user turn, identity-scrubbed
+    const firstPart = payload.request.contents[0].parts[0].text;
+    assert.match(firstPart, /^<system-instructions>/);
+    assert.doesNotMatch(firstPart, /Claude Code/);
+    assert.doesNotMatch(firstPart, /Anthropic/);
+    assert.match(firstPart, /security testing policy/);
+    assert.equal(payload.request.contents[0].parts[1].text, 'hi');
+});
+
+test('compat - system prompt gets its own turn when history starts with tool_result', () => {
+    const payload = buildCloudCodeRequest({
+        model: 'gemini-3.8-flash-high',
+        max_tokens: 1024,
+        system: 'Be terse.',
+        messages: [
+            { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: {} }] },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'ok' }] }
+        ]
+    }, 'proj', 'a@b.c');
+
+    assert.match(payload.request.contents[0].parts[0].text, /Be terse/);
+    assert.ok(payload.request.contents[2].parts[0].functionResponse);
+});
+
+test('compat - cloakMode none drops systemInstruction entirely', () => {
+    process.env.ANTIGRAVITY_CLOAK_MODE = 'none';
+    try {
+        const payload = buildCloudCodeRequest({
+            model: 'gemini-3.8-flash-high',
+            max_tokens: 64,
+            system: 'Be terse.',
+            messages: [{ role: 'user', content: 'hi' }]
+        }, 'proj', 'a@b.c');
+        assert.equal(payload.request.systemInstruction, undefined);
+    } finally {
+        delete process.env.ANTIGRAVITY_CLOAK_MODE;
+    }
+});
+
+test('compat - identity scrub is whole-word and case-sensitive', () => {
+    assert.equal(
+        scrubClientIdentity('Claude Code by Anthropic; convertAnthropicToGoogle stays; CLAUDE.md stays'),
+        'the assistant by the vendor; convertAnthropicToGoogle stays; CLAUDE.md stays'
+    );
+});
+
+test('compat - functionResponse.name is the tool name and is_error survives (Gemini)', () => {
+    const google = convertAnthropicToGoogle({
+        model: 'gemini-3.8-flash-high',
+        max_tokens: 1024,
+        messages: [
+            { role: 'user', content: 'run it' },
+            { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_123', name: 'Bash', input: { command: 'ls' } }] },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_123', is_error: true, content: 'boom' }] }
+        ],
+        tools: [{ name: 'Bash', description: 'run', input_schema: { type: 'object', properties: { command: { type: 'string' } } } }]
+    });
+
+    const functionResponse = google.contents[2].parts[0].functionResponse;
+    assert.equal(functionResponse.name, 'Bash');
+    assert.deepEqual(functionResponse.response, { error: 'boom' });
+});
+
+test('compat - Claude models keep result shape and tool_use id', () => {
+    const google = convertAnthropicToGoogle({
+        model: 'claude-sonnet-5-5-medium',
+        max_tokens: 1024,
+        messages: [
+            { role: 'user', content: 'run it' },
+            { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_9', name: 'Read', input: {} }] },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_9', is_error: true, content: 'nope' }] }
+        ]
+    });
+
+    const functionResponse = google.contents[2].parts[0].functionResponse;
+    assert.equal(functionResponse.name, 'Read');
+    assert.equal(functionResponse.id, 'toolu_9');
+    assert.deepEqual(functionResponse.response, { result: 'nope' });
+});
+
+test('compat - cleanSchema does not duplicate enum hints per nesting level', () => {
+    let schema = { type: 'string', enum: ['a', 'b'], description: 'leaf' };
+    for (let i = 0; i < 12; i++) {
+        schema = { type: 'object', properties: { child: schema } };
+    }
+    const out = cleanSchema(JSON.parse(JSON.stringify(schema)));
+    let node = out;
+    while (node.properties?.child) node = node.properties.child;
+    assert.equal(node.description, 'leaf (Allowed: a, b)');
+    assert.equal(node.type, 'STRING');
+});
+
+test('compat - tool schema depth cap rejects pathological nesting', () => {
+    let node = { type: 'string' };
+    for (let i = 0; i < MAX_TOOL_SCHEMA_DEPTH + 10; i++) {
+        node = { type: 'object', properties: { child: node } };
+    }
+    assert.throws(
+        () => assertToolSchemaDepth([{ name: 'deep', input_schema: node }]),
+        /invalid_request_error/
+    );
+    assert.doesNotThrow(() => assertToolSchemaDepth([
+        { name: 'ok', input_schema: { type: 'object', properties: { x: { type: 'array', items: { type: 'string' } } } } }
+    ]));
+    assert.doesNotThrow(() => assertToolSchemaDepth(undefined));
+});
+
+test('compat - loadCodeAssist tries prod before daily', () => {
+    assert.match(LOAD_CODE_ASSIST_ENDPOINTS[0], /^https:\/\/cloudcode-pa\./);
+    assert.match(LOAD_CODE_ASSIST_ENDPOINTS[1], /^https:\/\/daily-cloudcode-pa\./);
+});
+
+test('compat - fallback User-Agent version is current', () => {
+    assert.deepEqual(resolveUserAgentVersion({}), { version: '2.32.0', source: 'fallback' });
+});

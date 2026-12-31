@@ -23,9 +23,11 @@ export function convertRole(role) {
  * @param {string|Array} content - Anthropic message content
  * @param {boolean} isClaudeModel - Whether the model is a Claude model
  * @param {boolean} isGeminiModel - Whether the model is a Gemini model
+ * @param {Map<string, string>} [toolNamesById] - tool_use id -> tool name, so
+ *   functionResponse.name matches the original functionCall.name
  * @returns {Array} Google Generative AI parts array
  */
-export function convertContentToParts(content, isClaudeModel = false, isGeminiModel = false) {
+export function convertContentToParts(content, isClaudeModel = false, isGeminiModel = false, toolNamesById = null) {
     if (typeof content === 'string') {
         return [{ text: content }];
     }
@@ -141,8 +143,24 @@ export function convertContentToParts(content, isClaudeModel = false, isGeminiMo
                 responseContent = { result: texts || (imageParts.length > 0 ? 'Image attached' : '') };
             }
 
+            // A failed tool call (is_error: true) must not look like a success.
+            // Gemini reads an "error" key in functionResponse.response as the
+            // failure details. Claude models keep the plain "result" shape: how
+            // Cloud Code passes other keys on to Claude is not verified.
+            if (block.is_error && !isClaudeModel && responseContent && typeof responseContent === 'object'
+                && !Array.isArray(responseContent) && 'result' in responseContent) {
+                responseContent = { error: responseContent.result };
+            }
+
+            // functionResponse.name must be the tool's name, matching the
+            // functionCall it answers — not the synthetic toolu_* id.
+            const resolvedName = (block.tool_use_id && toolNamesById?.get(block.tool_use_id))
+                || block.name
+                || block.tool_use_id
+                || 'unknown';
+
             const functionResponse = {
-                name: block.tool_use_id || 'unknown',
+                name: resolvedName,
                 response: responseContent
             };
 

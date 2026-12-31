@@ -9,7 +9,7 @@ import {
     isThinkingModel
 } from '../constants.js';
 import { convertContentToParts, convertRole } from './content-converter.js';
-import { sanitizeSchema, cleanSchema } from './schema-sanitizer.js';
+import { sanitizeSchema, cleanSchema, assertToolSchemaDepth } from './schema-sanitizer.js';
 import {
     restoreThinkingSignatures,
     removeTrailingThinkingBlocks,
@@ -118,6 +118,23 @@ export function convertAnthropicToGoogle(anthropicRequest) {
         processedMessages = closeToolLoopForThinking(messages, 'claude');
     }
 
+    // Build lookup map from tool_use IDs to tool names so functionResponse.name
+    // matches the original functionCall.name rather than synthetic toolu_* IDs.
+    // Scan both lists: thinking recovery may drop or rewrite assistant turns,
+    // but their tool names still answer later tool_result blocks.
+    const toolNamesById = new Map();
+    for (const msgList of [messages, processedMessages]) {
+        if (!Array.isArray(msgList)) continue;
+        for (const msg of msgList) {
+            if (!Array.isArray(msg?.content)) continue;
+            for (const block of msg.content) {
+                if (block?.type === 'tool_use' && block.id && block.name) {
+                    toolNamesById.set(block.id, block.name);
+                }
+            }
+        }
+    }
+
     // Convert messages to contents, then filter unsigned thinking blocks
     for (const msg of processedMessages) {
         let msgContent = msg.content;
@@ -132,7 +149,7 @@ export function convertAnthropicToGoogle(anthropicRequest) {
             msgContent = reorderAssistantContent(msgContent);
         }
 
-        const parts = convertContentToParts(msgContent, isClaudeModel, isGeminiModel);
+        const parts = convertContentToParts(msgContent, isClaudeModel, isGeminiModel, toolNamesById);
 
         // SAFETY: Google API requires at least one part per content message
         // This happens when all thinking blocks are filtered out (unsigned)
@@ -227,6 +244,8 @@ export function convertAnthropicToGoogle(anthropicRequest) {
 
     // Convert tools to Google format
     if (tools && tools.length > 0) {
+        // Reject pathological nesting before the recursive schema passes run.
+        assertToolSchemaDepth(tools);
         const functionDeclarations = tools.map((tool, idx) => {
             // Extract name from various possible locations
             const name = tool.name || tool.function?.name || tool.custom?.name || `tool-${idx}`;

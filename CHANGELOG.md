@@ -54,3 +54,9 @@ All notable changes to the atc proxy and multi-account manager, ordered chronolo
 - **[FIX]** Fixed right border misalignment (|) in Model Mappings and TUI header boxes using strict column padding and Unicode box-drawing glyphs.
 - **[FIX]** Eliminated duplicate action rows in Engine Settings and restored clean, balanced spacing across all categories.
 
+## [Unreleased]
+
+- **[FIX]** Restored Cloud Code compatibility with current Claude Code: the caller's system prompt now rides in the first user turn instead of `systemInstruction` (which cloudcode-pa answers with an opaque 429 RESOURCE_EXHAUSTED), `systemInstruction` carries only the Antigravity identity (`cloakMode` / `ANTIGRAVITY_CLOAK_MODE`: strip/neutral/none/legacy), and Claude Code / Anthropic identity strings are scrubbed whole-word from the caller prompt.
+- **[FIX]** `functionResponse.name` now carries the real tool name instead of the synthetic `toolu_*` id, and failed tool results keep `is_error` semantics for Gemini models via the `error` response key.
+- **[FIX]** Tool schema cleaning runs in a single linear pass (enum/constraint hints no longer duplicate once per nesting level) and rejects tool definitions nested more than 128 levels deep.
+- **[CHANGED]** `loadCodeAssist` project discovery tries the prod endpoint before daily (better for fresh/unprovisioned accounts), and the fallback Antigravity User-Agent version is 2.32.0 so current models are not hidden on machines without a local Antigravity install.
