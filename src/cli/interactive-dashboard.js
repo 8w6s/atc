@@ -2510,8 +2510,8 @@ export async function runInteractiveDashboard(options = {}) {
                                         }
                                         if (key.name === 'up') pickerState.idx = Math.max(0, pickerState.idx - 1);
                                         else if (key.name === 'down') pickerState.idx = Math.min(models.length - 1, pickerState.idx + 1);
-                                        else if (key.name === 'pageup') pickerState.idx = Math.max(0, pickerState.idx - 14);
-                                        else if (key.name === 'pagedown') pickerState.idx = Math.min(models.length - 1, pickerState.idx + 14);
+                                        else if (key.name === 'pageup' || (key.ctrl && key.name === 'u') || (key.name === 'tab' && key.shift)) pickerState.idx = Math.max(0, pickerState.idx - 14);
+                                        else if (key.name === 'pagedown' || (key.ctrl && key.name === 'd') || (key.name === 'tab' && !key.shift)) pickerState.idx = Math.min(models.length - 1, pickerState.idx + 14);
                                         else if (key.name === 'home') pickerState.idx = 0;
                                         else if (key.name === 'end') pickerState.idx = Math.max(0, models.length - 1);
                                         else if (key.name === 'backspace') { pickerState.filter = pickerState.filter.slice(0, -1); pickerState.idx = 0; }
@@ -2863,7 +2863,7 @@ export async function runInteractiveDashboard(options = {}) {
                                         out += `${pointer}${name}${isCur ? `  \x1b[38;5;120m(current)\x1b[0m` : ''}${c.clearToEndOfLine}\n`;
                                     }
                                     out += `  \x1b[38;5;238m${'─'.repeat(76)}\x1b[0m${c.clearToEndOfLine}\n`;
-                                    out += `  ${c.textMuted}[↑↓] Move  ·  [PgUp/PgDn] Page  ·  Type to filter  ·  [Enter] Select exact model  ·  [ESC] Back${c.reset}${c.clearToEndOfLine}${c.clearToEndOfScreen}`;
+                                    out += `  ${c.textMuted}[↑↓] Move  ·  [Tab/Shift+Tab] Page  ·  Type to filter  ·  [Enter] Select exact model  ·  [ESC] Back${c.reset}${c.clearToEndOfLine}${c.clearToEndOfScreen}`;
                                     process.stdout.write(out);
                                     return;
                                 }
