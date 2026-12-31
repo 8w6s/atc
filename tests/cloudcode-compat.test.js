@@ -186,3 +186,16 @@ test('compat - invalidateStoredProject drops every stored project id', () => {
     assert.equal(account.subscription.tier, 'pro');
     assert.equal(cache.has(account.email), false);
 });
+
+import { validateGcpProjectId, projectSetupUrls } from '../src/utils/gcp-project.js';
+
+test('project - atc init project id validation', () => {
+    assert.equal(validateGcpProjectId('delta-carving-519413-r8').ok, true);
+    assert.equal(validateGcpProjectId('').ok, false);
+    assert.equal(validateGcpProjectId('My Project').ok, false);
+    assert.equal(validateGcpProjectId('-bad-').ok, false);
+    const numeric = validateGcpProjectId('446547648892');
+    assert.equal(numeric.ok, true);
+    assert.match(numeric.warning, /project number/);
+    assert.match(projectSetupUrls('delta-carving-519413-r8').geminiApi, /cloudaicompanion\.googleapis\.com/);
+});

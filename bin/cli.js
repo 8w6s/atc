@@ -36,6 +36,7 @@ import {
   getClaudeDesktopLauncherPath
 } from '../src/utils/claude-config.js';
 import { getDisplayWidth, renderRoundedBox } from '../src/utils/terminal-box.js';
+import { validateGcpProjectId, projectSetupUrls, projectEnableCommands } from '../src/utils/gcp-project.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -268,10 +269,110 @@ async function checkProxyHealth(port = getPort(), timeoutMs = 10000) {
   return false;
 }
 
+
+/*
+ * Required Google Cloud project.
+ *
+ * atc refuses to run until the user supplies their own GCP project ID:
+ * Cloud Code requests are billed to a project, and a stale/Google-
+ * assigned project the user does not control is how accounts get stuck
+ * on 403 SERVICE_DISABLED with no way to enable the API.
+ */
+function readConfiguredProject() {
+  const fromEnv = (process.env.ATC_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT || '').trim();
+  if (fromEnv) return fromEnv;
+  const flagIndex = args.indexOf('--project');
+  if (flagIndex !== -1 && args[flagIndex + 1]) return args[flagIndex + 1].trim();
+  const eq = args.find(a => a.startsWith('--project='));
+  if (eq) return eq.slice('--project='.length).trim();
+  try {
+    const cfg = JSON.parse(readFileSync(CONFIG_FILE, 'utf-8'));
+    return (cfg.customProjectId || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function saveConfiguredProject(project) {
+  ensureConfigDir();
+  let cfg = {};
+  if (existsSync(CONFIG_FILE)) {
+    try { cfg = JSON.parse(readFileSync(CONFIG_FILE, 'utf-8')); } catch { cfg = {}; }
+  }
+  cfg.customProjectId = project;
+  writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf-8');
+}
+
+function printProjectSetupGuide(project) {
+  const urls = projectSetupUrls(project);
+  console.log(`\n${c.bold}Enable the APIs on project ${c.cyan}${project}${c.reset}${c.bold} (one time):${c.reset}`);
+  console.log(`  1. Open: ${c.underline}${urls.geminiApi}${c.reset}`);
+  console.log(`     Click ${c.bold}Enable${c.reset} for "Gemini for Google Cloud API" (cloudaicompanion.googleapis.com).`);
+  console.log(`  2. Or with gcloud:`);
+  for (const cmd of projectEnableCommands(project)) {
+    console.log(`     ${c.cyan}${cmd}${c.reset}`);
+  }
+  console.log(`  3. Wait 1-2 minutes for propagation, then use atc normally.`);
+  console.log(`  ${c.gray}Full guide: docs/PROJECT-SETUP.md in the atc repo.${c.reset}\n`);
+}
+
+/**
+ * Returns the configured project, prompting (interactively) until a
+ * valid one is entered. Returns null when no project can be obtained
+ * (non-interactive shell without --project/env), in which case callers
+ * must refuse to proceed.
+ */
+async function ensureProjectConfigured() {
+  const existing = readConfiguredProject();
+  const checked = validateGcpProjectId(existing);
+  if (checked.ok) {
+    if (checked.warning) console.log(`${c.yellow}▲${c.reset} ${checked.warning}`);
+    saveConfiguredProject(checked.project);
+    return checked.project;
+  }
+
+  console.log(`\n${c.bold + c.bYellow}Google Cloud project required${c.reset}`);
+  console.log(`atc bills every Cloud Code request to a Google Cloud project.`);
+  console.log(`Enter ${c.bold}your own${c.reset} project ID so you control its APIs; without it`);
+  console.log(`requests die with 403 SERVICE_DISABLED on a project you cannot fix.`);
+  console.log(`${c.gray}No project yet? Create one at https://console.cloud.google.com/projectcreate`);
+  console.log(`Project ID is on the console home page, e.g. delta-carving-519413-r8.${c.reset}\n`);
+
+  if (!process.stdin.isTTY) {
+    console.error(`${c.red}▲ No project configured and stdin is not interactive.${c.reset}`);
+    console.error(`  Run: ${c.cyan}atc init --project <your-project-id>${c.reset}`);
+    console.error(`  Or set ${c.cyan}ATC_PROJECT_ID${c.reset} / ${c.cyan}GOOGLE_CLOUD_PROJECT${c.reset}.\n`);
+    return null;
+  }
+
+  const readline = await import('readline');
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    while (true) {
+      const answer = await new Promise(r => rl.question(`${c.bold}Google Cloud Project ID (required):${c.reset} `, r));
+      const result = validateGcpProjectId(answer);
+      if (result.ok) {
+        if (result.warning) console.log(`${c.yellow}▲${c.reset} ${result.warning}`);
+        saveConfiguredProject(result.project);
+        console.log(`${c.green}✓${c.reset} Project saved: ${c.cyan}${result.project}${c.reset}`);
+        printProjectSetupGuide(result.project);
+        return result.project;
+      }
+      console.log(`${c.red}▲${c.reset} ${result.error}`);
+    }
+  } finally {
+    rl.close();
+  }
+}
+
 /**
  * Start the server as a background process (or foreground with --log)
  */
 async function startServer({ forceFresh = false } = {}) {
+  const project = await ensureProjectConfigured();
+  if (!project) {
+    return { success: false, reason: 'project-required' };
+  }
   const logMode = args.includes('--log');
   let port = getPort();
 
@@ -724,6 +825,14 @@ async function initCommand() {
   printBox([`  ▸ ${c.bold + c.bCyan}Initializing atc (Antigravity to Claude)${c.reset}`], 67);
   console.log('');
 
+  const project = await ensureProjectConfigured();
+  if (!project) {
+    console.error(`${c.red}▲ atc init aborted: a Google Cloud project is required.${c.reset}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  console.log(`${c.green}✓${c.reset} Google Cloud project: ${c.cyan}${project}${c.reset}\n`);
+
   const port = getPort();
 
   // Singleton guard: if already initialized and healthy, prevent redundant spawns
@@ -778,6 +887,13 @@ async function reinitCommand() {
   console.log('');
 
   // Controlled cleanup of previous instance: ensure only 1 instance
+  const project = await ensureProjectConfigured();
+  if (!project) {
+    console.error(`${c.red}▲ atc reinit aborted: a Google Cloud project is required.${c.reset}\n`);
+    process.exitCode = 1;
+    return;
+  }
+
   console.log(`${c.cyan}•${c.reset} Ensuring any existing proxy daemon is stopped...`);
   await stopServer({ silent: true });
 

@@ -79,10 +79,18 @@ npm link --force
 
 ### 2. Initialize
 
-Configures `~/.claude/settings.json` and optionally sets up background auto-start on Windows boot:
+Configures `~/.claude/settings.json` and optionally sets up background auto-start on Windows boot.
+
+**A Google Cloud project of your own is required.** Cloud Code requests are
+billed to a project; on a project you do not control, Google answers
+`403 SERVICE_DISABLED` and there is nothing to click to fix it. Enable
+**Gemini for Google Cloud API** (`cloudaicompanion.googleapis.com`) on your
+project first, then pass its Project ID. Full walkthrough:
+[docs/PROJECT-SETUP.md](docs/PROJECT-SETUP.md).
 
 ```bash
-atc init
+atc init --project <your-project-id>
+# or run `atc init` and type the project ID when asked (required)
 ```
 
 ### 3. Launch Dashboard
@@ -102,7 +110,7 @@ atc
 | Command | Description |
 | :--- | :--- |
 | `atc` | Open interactive TUI dashboard (default) |
-| `atc init` | Initial setup: configure Claude Code settings and Windows startup |
+| `atc init --project <id>` | Initial setup (Google Cloud project required): configure Claude Code settings and Windows startup |
 | `atc reinit` | Re-sync configuration and restart daemon |
 | `atc defuse` | Remove Windows startup shortcut and Claude Code proxy settings |
 | `atc uninstall` | Remove daemon, configuration, and optionally purge `~/.config/atc` |
