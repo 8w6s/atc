@@ -4,7 +4,7 @@ import { buildCloudCodeRequest } from '../src/cloudcode/request-builder.js';
 import { convertAnthropicToGoogle } from '../src/format/request-converter.js';
 import { cleanSchema, assertToolSchemaDepth, MAX_TOOL_SCHEMA_DEPTH } from '../src/format/schema-sanitizer.js';
 import { scrubClientIdentity } from '../src/format/client-identity.js';
-import { LOAD_CODE_ASSIST_ENDPOINTS, ANTIGRAVITY_SYSTEM_INSTRUCTION } from '../src/constants.js';
+import { LOAD_CODE_ASSIST_ENDPOINTS, ANTIGRAVITY_SYSTEM_INSTRUCTION, OAUTH_CONFIG } from '../src/constants.js';
 import { resolveUserAgentVersion } from '../src/utils/version-detector.js';
 import { isAccountBanned, isBanInvalidReason, isValidationRequired, isServiceDisabledProject } from '../src/cloudcode/rate-limit-state.js';
 import { invalidateStoredProject, pickStoredProject } from '../src/account-manager/credentials.js';
@@ -128,6 +128,18 @@ test('compat - tool schema depth cap rejects pathological nesting', () => {
         { name: 'ok', input_schema: { type: 'object', properties: { x: { type: 'array', items: { type: 'string' } } } } }
     ]));
     assert.doesNotThrow(() => assertToolSchemaDepth(undefined));
+});
+
+test('compat - OAuth client defaults exist so fresh installs can log in', () => {
+    assert.ok(OAUTH_CONFIG.clientId.length > 0);
+    assert.ok(OAUTH_CONFIG.clientSecret.length > 0);
+
+    process.env.GOOGLE_OAUTH_CLIENT_ID = 'override-id';
+    try {
+        assert.equal(OAUTH_CONFIG.clientId, 'override-id');
+    } finally {
+        delete process.env.GOOGLE_OAUTH_CLIENT_ID;
+    }
 });
 
 test('compat - loadCodeAssist tries prod before daily', () => {

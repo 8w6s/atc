@@ -480,10 +480,6 @@ async function ensureOAuthConfigured(project) {
  * Start the server as a background process (or foreground with --log)
  */
 async function startServer({ forceFresh = false } = {}) {
-  const project = await ensureProjectConfigured();
-  if (!project) {
-    return { success: false, reason: 'project-required' };
-  }
   const logMode = args.includes('--log');
   let port = getPort();
 
@@ -936,21 +932,6 @@ async function initCommand() {
   printBox([`  ▸ ${c.bold + c.bCyan}Initializing atc (Antigravity to Claude)${c.reset}`], 67);
   console.log('');
 
-  const project = await ensureProjectConfigured();
-  if (!project) {
-    console.error(`${c.red}▲ atc init aborted: a Google Cloud project is required.${c.reset}\n`);
-    process.exitCode = 1;
-    return;
-  }
-  console.log(`${c.green}✓${c.reset} Google Cloud project: ${c.cyan}${project}${c.reset}\n`);
-
-  const oauth = await ensureOAuthConfigured(project);
-  if (!oauth) {
-    console.error(`${c.red}▲ atc init aborted: a Google OAuth client is required for account login.${c.reset}\n`);
-    process.exitCode = 1;
-    return;
-  }
-  console.log(`${c.green}✓${c.reset} Google OAuth client configured\n`);
 
   const port = getPort();
 
@@ -1006,12 +987,6 @@ async function reinitCommand() {
   console.log('');
 
   // Controlled cleanup of previous instance: ensure only 1 instance
-  const project = await ensureProjectConfigured();
-  if (!project) {
-    console.error(`${c.red}▲ atc reinit aborted: a Google Cloud project is required.${c.reset}\n`);
-    process.exitCode = 1;
-    return;
-  }
 
   console.log(`${c.cyan}•${c.reset} Ensuring any existing proxy daemon is stopped...`);
   await stopServer({ silent: true });
@@ -1571,10 +1546,6 @@ async function main() {
 
     case 'login':
     case 'add': {
-      const project = await ensureProjectConfigured();
-      if (!project) { process.exitCode = 1; break; }
-      const oauth = await ensureOAuthConfigured(project);
-      if (!oauth) { process.exitCode = 1; break; }
       const noBrowser = args.includes('--no-browser');
       await loginAccount({ noBrowser });
       break;
