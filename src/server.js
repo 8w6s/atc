@@ -9,6 +9,7 @@ import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { sendMessage, sendMessageStream, listModels, getModelQuotas, getSubscriptionTier, isValidModel } from './cloudcode/index.js';
+import { isBanInvalidReason } from './cloudcode/rate-limit-state.js';
 import { config, reloadConfig } from './config.js';
 import { getPackageVersion, formatDuration, sleep } from './utils/helpers.js';
 import { estimateAnthropicInputTokens } from './utils/token-counter.js';
@@ -433,7 +434,7 @@ function formatQuotaMap(quotas = {}) {
 function classifyInvalidStatus(account) {
     const reason = (account.invalidReason || '').toLowerCase();
     if (account.verifyUrl) return 'verify-required';
-    if (reason.includes('tos') || reason.includes('banned') || reason.includes('suspended') || reason.includes('terms of service')) {
+    if (isBanInvalidReason(reason)) {
         return 'banned';
     }
     return 'invalid';

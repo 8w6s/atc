@@ -99,21 +99,20 @@ export function isPermanentAuthFailure(errorText) {
 }
 
 /**
- * Detect if 403 error is due to VALIDATION_REQUIRED or PERMISSION_DENIED.
- * These are account-level errors that should trigger account rotation,
- * not just endpoint rotation. The account needs validation (e.g., captcha,
- * terms acceptance) which cannot be resolved by trying different endpoints.
+ * Detect if 403 error is due to VALIDATION_REQUIRED: the account needs
+ * validation (e.g. captcha, terms acceptance), which trying a different
+ * endpoint cannot resolve. Generic PERMISSION_DENIED / ACCESS_DENIED 403s
+ * are deliberately excluded — they are also project/endpoint-level answers
+ * (the same narrow rule antigravity-claude-proxy uses), so those fall
+ * through to the next endpoint instead of marking the account invalid.
  * @param {string} errorText - Error message from API
- * @returns {boolean} True if validation/permission error requiring account rotation
+ * @returns {boolean} True if validation is required for this account
  */
 export function isValidationRequired(errorText) {
     const lower = (errorText || '').toLowerCase();
     return lower.includes('validation_required') ||
         lower.includes('account_disabled') ||
-        lower.includes('user_disabled') ||
-        lower.includes('permission_denied') ||
-        lower.includes('access_denied') ||
-        lower.includes('consumer plan');
+        lower.includes('user_disabled');
 }
 
 /**
@@ -144,9 +143,16 @@ export function extractVerificationUrl(errorText) {
 
 /*
  * Distinguish recoverable Google checkpoints (403 VALIDATION_REQUIRED with a
- * browser verification URL) from permanent service / ToS suspensions so
- * verified accounts remain recoverable via the dashboard while true bans lock
- * token refresh immediately.
+ * browser verification URL) and project/service-level 403s from a permanent
+ * account ToS ban, so only true bans lock token refresh.
+ *
+ * A ban is the specific pairing Google uses for a ToS-disabled account:
+ * "has been disabled" + "violation of terms of service" (the same narrow
+ * rule antigravity-claude-proxy uses). Loose markers such as
+ * `service_disabled`, `terms_of_service` or `policy_violation` also appear
+ * in recoverable/project-level 403 bodies; treating any one of them as a
+ * ban permanently locks accounts that were never banned, with no recheck
+ * path because refresh is blocked from then on.
  */
 export function isAccountBanned(errorText) {
     if (!errorText) return false;
@@ -154,16 +160,23 @@ export function isAccountBanned(errorText) {
     if (lower.includes('validation_required') || lower.includes('verify your account') || extractVerificationUrl(errorText)) {
         return false;
     }
-    return lower.includes('violation of terms of service') ||
-        lower.includes('this service has been disabled in this account') ||
-        lower.includes('account has been disabled') ||
-        lower.includes('your account has been suspended') ||
-        lower.includes('account_deactivated') ||
-        lower.includes('account_suspended') ||
+    return lower.includes('has been disabled') &&
+        lower.includes('violation of terms of service');
+}
+
+/*
+ * Whether a stored invalidReason is the ban mark atc itself writes
+ * ('Account suspended / ToS restriction by Google') or an equivalent raw
+ * ban reason. Word-boundary matching: a bare `includes('tos')` also fires
+ * on unrelated reasons that merely contain those letters.
+ */
+export function isBanInvalidReason(reason) {
+    if (!reason) return false;
+    const lower = String(reason).toLowerCase();
+    return /\b(tos|banned|suspended)\b/.test(lower) ||
         lower.includes('tos_violation') ||
-        lower.includes('terms_of_service') ||
-        lower.includes('policy_violation') ||
-        lower.includes('service_disabled');
+        lower.includes('terms of service') ||
+        lower.includes('disabled in this account');
 }
 
 /**

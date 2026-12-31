@@ -19,6 +19,7 @@ import {
   loginAccount,
   removeAccount,
   toggleAccount,
+  unbanAccount,
   showModelMappings,
   showBackendModels
 } from '../src/cli/terminal-manager.js';
@@ -617,6 +618,7 @@ ${c.bold + c.bCyan}━━━ DASHBOARD & ACCOUNTS ━━━━━━━━━━
   ${c.cyan}remove <id>${c.reset}         Remove account from pool by index (1-9) or email
   ${c.cyan}switch <id>${c.reset}         Switch active account by index (1-9) or email
   ${c.cyan}toggle <id>${c.reset}         Enable or disable account in rotation pool
+  ${c.cyan}unban <id>${c.reset}          Clear a saved [banned]/invalid mark so the account can be probed again
   ${c.cyan}check, probe${c.reset}        Probe all accounts and refresh live quota stats
 
 ${c.bold + c.bCyan}━━━ MODELS & SETTINGS ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${c.reset}
@@ -1407,6 +1409,10 @@ async function main() {
       await toggleAccount(args[1]);
       break;
 
+    case 'unban':
+      await unbanAccount(args[1]);
+      break;
+
     case 'models': {
       const target = args.slice(1).find(a => !a.startsWith('-'));
       await showBackendModels(target, { refresh: args.includes('--refresh') });
@@ -1440,6 +1446,7 @@ async function main() {
       else if (sub === 'switch') await switchAccount(args[2]);
       else if (sub === 'verify' || sub === 'check') await checkAccounts();
       else if (sub === 'remove') await removeAccount(args[2]);
+      else if (sub === 'unban') await unbanAccount(args[2]);
       else if (sub === 'add') await loginAccount({ noBrowser: args.includes('--no-browser') });
       else await showAccountStatus();
       break;

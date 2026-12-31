@@ -8,6 +8,7 @@ import { getPackageVersion } from '../utils/helpers.js';
 import { renderRoundedBox, padEndVisible, truncateVisible } from '../utils/terminal-box.js';
 import { syncClaudeDesktopIntegration } from '../utils/claude-config.js';
 import { SAFETY_TIPS, getTipTickerFrame } from './tips.js';
+import { isBanInvalidReason } from '../cloudcode/rate-limit-state.js';
 import {
     normalizeCustomProfile,
     evaluateCustomProfileRisk,
@@ -639,13 +640,9 @@ export async function runInteractiveDashboard(options = {}) {
 
                 const isInvalid = acc.isInvalid || live.status === 'invalid' || live.status === 'banned' || live.status === 'verify-required';
                 const hasVerifyUrl = !!(acc.verifyUrl || live.verifyUrl);
-                const invalidReasonLower = (acc.invalidReason || live.error || '').toLowerCase();
                 const isBanned = !hasVerifyUrl && (
                     live.status === 'banned' ||
-                    invalidReasonLower.includes('tos') ||
-                    invalidReasonLower.includes('banned') ||
-                    invalidReasonLower.includes('suspended') ||
-                    invalidReasonLower.includes('terms of service')
+                    isBanInvalidReason(acc.invalidReason || live.error)
                 );
                 const isLimited = Object.values(acc.modelRateLimits || {}).some(
                     l => l.isRateLimited && l.resetTime > Date.now()
@@ -3291,13 +3288,9 @@ export async function runInteractiveDashboard(options = {}) {
                                 const live = liveMap.get(acc.email) || {};
                                 const isInvalid = acc.isInvalid || live.status === 'invalid' || live.status === 'banned' || live.status === 'verify-required';
                                 const hasVerifyUrl = !!(acc.verifyUrl || live.verifyUrl);
-                                const reasonLower = (acc.invalidReason || live.error || '').toLowerCase();
                                 const isBanned = !hasVerifyUrl && (
                                     live.status === 'banned' ||
-                                    reasonLower.includes('tos') ||
-                                    reasonLower.includes('banned') ||
-                                    reasonLower.includes('suspended') ||
-                                    reasonLower.includes('terms of service')
+                                    isBanInvalidReason(acc.invalidReason || live.error)
                                 );
                                 const isLimited = live.status === 'rate-limit' || live.status === 'rate-limited' || (live.rateLimitReset && live.rateLimitReset > Date.now());
                                 const isDisabled = !acc.enabled;

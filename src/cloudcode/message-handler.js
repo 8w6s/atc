@@ -282,21 +282,28 @@ export async function sendMessage(anthropicRequest, accountManager, fallbackEnab
                                 throw new Error(`invalid_request_error: ${errorText}`);
                             }
 
-                            // 403 Forbidden / ToS Restriction / Permission Denied
-                            if (response.status === 403) {
-                                const isBan = isAccountBanned(errorText);
-                                const verifyUrl = extractVerificationUrl(errorText);
-                                const reason = isBan
-                                    ? 'Account suspended / ToS restriction by Google'
-                                    : (verifyUrl ? 'Account requires verification (403)' : '403 Forbidden / Permission Denied');
-
-                                logger.error(`[ATC SAFETY SHIELD] 403 Restriction on ${account.email}: ${reason}`);
-                                accountManager.markInvalid(account.email, reason, verifyUrl);
+                            // 403: only a true ToS ban or a validation checkpoint is an
+                            // account-level answer worth marking invalid. Any other 403
+                            // (project/endpoint-level PERMISSION_DENIED etc.) falls
+                            // through to the next endpoint below, matching
+                            // antigravity-claude-proxy — marking the account invalid
+                            // for those is how healthy accounts ended up [banned].
+                            if (response.status === 403 && isAccountBanned(errorText)) {
+                                logger.error(`[ATC SAFETY SHIELD] 403 ToS ban on ${account.email}: Account suspended / ToS restriction by Google`);
+                                accountManager.markInvalid(account.email, 'Account suspended / ToS restriction by Google');
                                 accountManager.saveToDisk().catch(() => {});
-
-                                // CRITICAL: Halt immediately. Do NOT retry other endpoints or cycle to another account!
                                 throw new AccountForbiddenError(
-                                    `[ATC SAFETY SHIELD] Account ${account.email} received 403 Forbidden (${reason}). Rotation halted immediately to protect remaining accounts.`,
+                                    `[ATC SAFETY SHIELD] Account ${account.email} received 403 Forbidden (Account suspended / ToS restriction by Google). Rotation halted immediately to protect remaining accounts.`,
+                                    account.email
+                                );
+                            }
+                            if (response.status === 403 && isValidationRequired(errorText)) {
+                                const verifyUrl = extractVerificationUrl(errorText);
+                                logger.error(`[ATC SAFETY SHIELD] 403 validation required on ${account.email}`);
+                                accountManager.markInvalid(account.email, 'Account requires verification (403)', verifyUrl);
+                                accountManager.saveToDisk().catch(() => {});
+                                throw new AccountForbiddenError(
+                                    `[ATC SAFETY SHIELD] Account ${account.email} received 403 Forbidden (Account requires verification (403)). Rotation halted immediately to protect remaining accounts.`,
                                     account.email
                                 );
                             }

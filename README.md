@@ -120,6 +120,7 @@ atc
 | `atc remove <id \| email>` | Remove account from pool by index (1-based) or email |
 | `atc switch <id \| email>` | Switch active routing account |
 | `atc toggle <id \| email>` | Enable or disable account in rotation pool |
+| `atc unban <id \| email>` | Clear a saved [banned]/invalid mark so the account can be probed again (e.g. after Google lifts a restriction) |
 | `atc check` | Probe all accounts and refresh quota cache |
 
 ### Models & Settings
