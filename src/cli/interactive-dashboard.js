@@ -126,7 +126,26 @@ function formatPlanBadge(tier) {
 /**
  * Extract 5-hour quota and weekly quota metrics from models
  */
-function getAccountQuotaSummary(models = {}) {
+function getAccountQuotaSummary(models = {}, quotaSummary = null) {
+    // Prefer real window buckets from retrieveUserQuotaSummary when present.
+    if (Array.isArray(quotaSummary)) {
+        let fiveHour = null; let weekly = null;
+        for (const g of quotaSummary) {
+            for (const b of g.buckets || []) {
+                if (typeof b.remainingFraction !== 'number') continue;
+                const w = String(b.window || b.bucketId || '').toUpperCase();
+                const entry = {
+                    remainingPct: Math.round(b.remainingFraction * 100),
+                    remainingFraction: b.remainingFraction,
+                    resetMs: b.resetTime ? Math.max(0, new Date(b.resetTime).getTime() - Date.now()) : 0,
+                    resetTime: b.resetTime, model: g.displayName || b.displayName || ''
+                };
+                if (w.includes('WEEK')) { if (!weekly || entry.remainingFraction < weekly.remainingFraction) weekly = entry; }
+                else if (w.includes('5') || w.includes('FIVE') || w.includes('HOUR')) { if (!fiveHour || entry.remainingFraction < fiveHour.remainingFraction) fiveHour = entry; }
+            }
+        }
+        if (fiveHour || weekly) return { fiveHour, weekly };
+    }
     let fiveHour = null;
     let weekly = null;
     const now = Date.now();
@@ -671,7 +690,7 @@ export async function runInteractiveDashboard(options = {}) {
 
                 // Column 3 & 4: 5h-Cap and Weekly Quota (strict 4-char formatted percentage + 4 spaces padding = 8 chars)
                 const models = lim.limits || lim.models || acc.quota?.models || live.models || {};
-                const qSummary = getAccountQuotaSummary(models);
+                const qSummary = getAccountQuotaSummary(models, lim.quotaSummary || acc.quota?.summary);
 
                 let fiveText = '100%';
                 let fiveColor = '\x1b[38;5;120m';
