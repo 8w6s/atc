@@ -6,6 +6,7 @@
 
 import express from 'express';
 import { timingSafeEqual } from 'crypto';
+import { obscuraSearch } from './search/obscura-search.js';
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -1128,6 +1129,25 @@ app.post('/v1/messages', async (req, res) => {
 
         // Pick up manual config.json edits (modelMapping etc.) without restart
         reloadConfigIfChanged();
+
+        // Native Obscura search: when the client offers web_search and the
+        // user picked the obscura backend, ATC searches itself and injects
+        // raw sources into the last user turn.
+        if ((config?.searchBackend || 'grounding') === 'obscura' &&
+            (tools || []).some((t) => String(t.type || '').startsWith('web_search') || t.name === 'web_search')) {
+            const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+            const query = typeof lastUser?.content === 'string'
+                ? lastUser.content
+                : (lastUser?.content || []).filter((b) => b.type === 'text').map((b) => b.text).join(' ');
+            if (query) {
+                const results = await obscuraSearch(query.slice(0, 300));
+                if (results.length && lastUser) {
+                    const block = { type: 'text', text: `\n\n[Web search results via Obscura]\n${results.map((r, i) => `${i + 1}. ${r.title} — ${r.url}`).join('\n')}` };
+                    if (typeof lastUser.content === 'string') lastUser.content = [{ type: 'text', text: lastUser.content }, block];
+                    else if (Array.isArray(lastUser.content)) lastUser.content.push(block);
+                }
+            }
+        }
 
 
         // Resolve model mapping if configured

@@ -191,6 +191,7 @@ Detailed code-level history of architectural changes, feature additions/removals
 
 ## [v1.0.2] - 2026-12-31 (Latest)
 
+- **[FEAT]** Web Search Backend setting: choose Google grounding or native Obscura search (ATC runs the local Obscura headless browser and injects raw sources), or off.
 - **[FEAT]** Native web search: Anthropic's `web_search` server tool is mapped to Google Search grounding, and grounding results return as `web_search_tool_result` blocks, so Claude Code search works through ATC.
 - **[FIX]** Audit critical wave: control endpoints no longer trust forwarded (reverse-proxy) requests as loopback, malformed model/messages types return 400 instead of killing the daemon, API-key comparison is byte-safe, and short-429 retries are capped.
 - **[FIX]** `atc quota` prints exactly one line per account so accounts never run together.
