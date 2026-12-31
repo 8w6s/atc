@@ -164,7 +164,7 @@ app.use('/v1', (req, res, next) => {
         providedKey = xApiKey;
     }
 
-    const keyOk = providedKey.length === config.apiKey.length &&
+    const keyOk = Buffer.byteLength(providedKey) === Buffer.byteLength(config.apiKey) &&
         timingSafeEqual(Buffer.from(providedKey), Buffer.from(config.apiKey));
     if (!keyOk) {
         logger.warn(`[API] Unauthorized request from ${req.ip}, invalid API key`);
@@ -184,6 +184,9 @@ app.use('/v1', (req, res, next) => {
 usageStats.setupMiddleware(app);
 
 function isLoopbackRequest(req) {
+    // A reverse proxy (Caddy/nginx on the same VPS) makes every remote
+    // request arrive from loopback; forwarding headers give it away.
+    if (req.headers['x-forwarded-for'] || req.headers['x-real-ip'] || req.headers['forwarded']) return false;
     const addr = req.socket?.remoteAddress || req.ip || '';
     return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
@@ -194,7 +197,7 @@ function isAuthorizedControlRequest(req) {
         const authHeader = req.headers['authorization'];
         const xApiKey = req.headers['x-api-key'];
         const provided = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : xApiKey;
-        if (provided && provided.length === config.apiKey.length &&
+        if (provided && Buffer.byteLength(provided) === Buffer.byteLength(config.apiKey) &&
             timingSafeEqual(Buffer.from(provided), Buffer.from(config.apiKey))) return true;
     }
     return false;
@@ -1098,6 +1101,9 @@ function setUnifiedQuotaHeaders(res) {
 app.post('/v1/messages', async (req, res) => {
     setUnifiedQuotaHeaders(res);
     const reqStartMs = Date.now();
+    if (typeof req.body?.model !== 'string' || !Array.isArray(req.body?.messages)) {
+        return res.status(400).json({ type: 'error', error: { type: 'invalid_request_error', message: 'model must be a string and messages an array' } });
+    }
     let originalRequestedModel = req.body?.model || 'claude-3-5-sonnet-20241022';
     let resolvedModelId = originalRequestedModel;
     let selectedAccountEmail = null;

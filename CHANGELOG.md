@@ -56,6 +56,7 @@ All notable changes to the atc proxy and multi-account manager, ordered chronolo
 
 ## [v1.0.2] (Latest)
 
+- **[FIX]** Audit critical wave: control endpoints no longer trust forwarded (reverse-proxy) requests as loopback, malformed model/messages types return 400 instead of killing the daemon, API-key comparison is byte-safe, and short-429 retries are capped.
 - **[FIX]** `atc quota` prints exactly one line per account so accounts never run together.
 - **[FIX]** `/account-limits` response now actually includes `quotaSummary` (it was dropped when building the response), and `atc quota` reads per-model quota from `limits`.
 - **[FIX]** `atc quota` falls back to per-model quota numbers when window buckets are not reported, and quota-summary probing also tries the sandbox endpoint.

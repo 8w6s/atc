@@ -242,7 +242,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                             }
 
                             // For very short rate limits (< 1 second), wait and retry same endpoint
-                            if (resetMs !== null && resetMs < 1000) {
+                            if (resetMs !== null && resetMs < 1000 && capacityRetryCount < 5) { capacityRetryCount++;
                                 logger.info(`[CloudCode] Short rate limit on ${account.email} (${resetMs}ms), waiting and retrying...`);
                                 await sleep(resetMs);
                                 continue;
