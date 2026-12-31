@@ -191,6 +191,7 @@ Detailed code-level history of architectural changes, feature additions/removals
 
 ## [v1.0.2] - 2026-12-31 (Latest)
 
+- **[FIX]** `/account-limits` response now actually includes `quotaSummary` (it was dropped when building the response), and `atc quota` reads per-model quota from `limits`.
 - **[FIX]** `atc quota` falls back to per-model quota numbers when window buckets are not reported, and quota-summary probing also tries the sandbox endpoint.
 - **[FEAT]** `atc quota` prints the real quota windows as text, and `atc init` offers to install an `/atc-quota` skill so the agent relays ATC's own numbers verbatim instead of estimating.
 - **[FEAT]** Quota windows are reported to Claude Code/Desktop via `anthropic-ratelimit-unified-5h/7d-*` response headers on `/v1/messages`, so the client's usage display reflects Google quota.
