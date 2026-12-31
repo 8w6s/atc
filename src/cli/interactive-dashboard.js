@@ -1544,7 +1544,43 @@ export async function runInteractiveDashboard(options = {}) {
                     process.stdout.write(out);
                 }
 
+                async function ensureObscuraInstalled() {
+                    const { spawnSync } = await import('child_process');
+                    const check = spawnSync('obscura', ['--version'], { encoding: 'utf8' });
+                    if (!check.error && check.status === 0) return true;
+                    // Dedicated screen: install or cancel.
+                    process.stdout.write(c.cursorHome + c.clearScreen);
+                    process.stdout.write([
+                        `${c.bCyan}Obscura is not installed${c.reset}`,
+                        '',
+                        'You picked the obscura search backend, but the `obscura`',
+                        'binary was not found in PATH.',
+                        '',
+                        '  [I] Install now (Scoop on Windows, release binary elsewhere)',
+                        '  [C] Cancel and keep Google grounding',
+                        ''
+                    ].join('\n'));
+                    const choice = await new Promise((resolve) => {
+                        const onKey = (str, key) => {
+                            const k = (key?.name || str || '').toLowerCase();
+                            if (k === 'i') { process.stdin.removeListener('keypress', onKey); resolve('install'); }
+                            else if (k === 'c' || k === 'escape') { process.stdin.removeListener('keypress', onKey); resolve('cancel'); }
+                        };
+                        process.stdin.on('keypress', onKey);
+                    });
+                    if (choice === 'cancel') return false;
+                    process.stdout.write('\nInstalling Obscura...\n');
+                    const install = process.platform === 'win32'
+                        ? spawnSync('scoop', ['install', 'https://raw.githubusercontent.com/h4ckf0r0day/obscura/main/scoop/obscura.json'], { stdio: 'inherit', shell: true })
+                        : spawnSync('sh', ['-c', 'curl -LO https://github.com/h4ckf0r0day/obscura/releases/latest/download/obscura-x86_64-linux.tar.gz && tar xzf obscura-x86_64-linux.tar.gz && sudo mv obscura obscura-worker /usr/local/bin/ 2>/dev/null || mv obscura obscura-worker ~/.local/bin/'], { stdio: 'inherit' });
+                    const recheck = spawnSync('obscura', ['--version'], { encoding: 'utf8' });
+                    return !recheck.error && recheck.status === 0;
+                }
+
                 async function saveAllSettings() {
+                    if (state.searchBackend === 'obscura' && !(await ensureObscuraInstalled())) {
+                        state.searchBackend = 'grounding';
+                    }
                     const accSel = {
                         ...(config.accountSelection || {}),
                         stepThreshold: state.thresholdPct / 100,
