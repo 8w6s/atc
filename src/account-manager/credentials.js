@@ -171,7 +171,11 @@ export async function getTokenForAccount(account, tokenCache, onInvalid, onSave)
  * still passed to discovery as metadata.duetProject.
  */
 export function pickStoredProject({ cached, managedProjectId, legacyProjectId, configuredProject }) {
-    return cached || managedProjectId || legacyProjectId || configuredProject || null;
+    // A stored id equal to the configured project is poisoned state from
+    // when init forced it (or discovery echoed it back): cloudcode-pa
+    // rejects it, so it must never be picked again.
+    const usable = (v) => (v && v !== configuredProject ? v : null);
+    return usable(cached) || usable(managedProjectId) || usable(legacyProjectId) || null;
 }
 
 export async function getProjectForAccount(account, token, projectCache, onSave = null) {
@@ -184,9 +188,7 @@ export async function getProjectForAccount(account, token, projectCache, onSave 
         cached: projectCache.get(account.email),
         managedProjectId: parts.managedProjectId,
         legacyProjectId: account.projectId,
-        // Never bill the configured project while a managed one can be
-        // discovered; it only serves as the last-resort fallback below.
-        configuredProject: null,
+        configuredProject,
     });
     if (stored) {
         projectCache.set(account.email, stored);
@@ -196,10 +198,11 @@ export async function getProjectForAccount(account, token, projectCache, onSave 
         return stored;
     }
 
-    // Discover managed project, passing the stored or configured project
-    // for metadata.duetProject so onboarding can link the user's project.
+    // Discover the managed project. Never pass the configured project as
+    // metadata.duetProject: Google echoes it back as the companion
+    // project, and cloudcode-pa then rejects it with SERVICE_DISABLED.
     // Reference: opencode-antigravity-auth - discoverProject handles fallback internally
-    const { project, subscription } = await discoverProject(token, parts.projectId || configuredProject || undefined, account.email);
+    const { project, subscription } = await discoverProject(token, parts.projectId, account.email, { rejectProject: configuredProject || null });
 
     // Store managedProjectId back in refresh token (if we got a real project)
     if (project && project !== DEFAULT_PROJECT_ID) {
@@ -258,7 +261,7 @@ export async function getProjectForAccount(account, token, projectCache, onSave 
  * @param {string} [projectId] - Optional project ID from refresh token (for metadata.duetProject)
  * @returns {Promise<{project: string, subscription: {tier: string, projectId: string|null, detectedAt: string}|null}>} Project and subscription info
  */
-export async function discoverProject(token, projectId = undefined, accountKey = null) {
+export async function discoverProject(token, projectId = undefined, accountKey = null, { rejectProject = null } = {}) {
     let lastError = null;
     let gotSuccessfulResponse = false;
     let loadCodeAssistData = null;
@@ -296,13 +299,15 @@ export async function discoverProject(token, projectId = undefined, accountKey =
             // Extract subscription tier from response
             const subscription = extractSubscriptionFromResponse(data);
 
-            if (typeof data.cloudaicompanionProject === 'string') {
-                logger.success(`[AccountManager] Discovered project: ${data.cloudaicompanionProject}`);
-                return { project: data.cloudaicompanionProject, subscription };
+            const companion = typeof data.cloudaicompanionProject === 'string'
+                ? data.cloudaicompanionProject
+                : data.cloudaicompanionProject?.id;
+            if (companion && companion !== rejectProject) {
+                logger.success(`[AccountManager] Discovered project: ${companion}`);
+                return { project: companion, subscription };
             }
-            if (data.cloudaicompanionProject?.id) {
-                logger.success(`[AccountManager] Discovered project: ${data.cloudaicompanionProject.id}`);
-                return { project: data.cloudaicompanionProject.id, subscription };
+            if (companion) {
+                logger.warn(`[AccountManager] Companion project ${companion} is the configured user project, which cloudcode-pa rejects; onboarding for a managed project instead`);
             }
 
             // No project found - log tier data and try to onboard the user
@@ -328,9 +333,9 @@ export async function discoverProject(token, projectId = undefined, accountKey =
         const onboardedProject = await onboardUser(
             token,
             tierId,
-            projectId  // Original projectId without fallback
+            rejectProject ? undefined : projectId
         );
-        if (onboardedProject) {
+        if (onboardedProject && onboardedProject !== rejectProject) {
             logger.success(`[AccountManager] Successfully onboarded, project: ${onboardedProject}`);
             const subscription = extractSubscriptionFromResponse(loadCodeAssistData);
             return { project: onboardedProject, subscription };
@@ -346,7 +351,7 @@ export async function discoverProject(token, projectId = undefined, accountKey =
 
     // Fallback: use projectId if available, otherwise use default
     // Reference: opencode-antigravity-auth/src/plugin/project.ts
-    if (projectId) {
+    if (projectId && projectId !== rejectProject) {
         return { project: projectId, subscription: null };
     }
     return { project: DEFAULT_PROJECT_ID, subscription: null };
