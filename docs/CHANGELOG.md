@@ -191,6 +191,7 @@ Detailed code-level history of architectural changes, feature additions/removals
 
 ## [v1.0.2] - 2026-12-31 (Latest)
 
+- **[FEAT]** Quota windows are reported to Claude Code/Desktop via `anthropic-ratelimit-unified-5h/7d-*` response headers on `/v1/messages`, so the client's usage display reflects Google quota.
 - **[FEAT]** Dashboard 5h-Cap/Weekly columns now use the real `retrieveUserQuotaSummary` window buckets when available, falling back to per-model quota.
 - **[FEAT]** Real 5-hour/weekly quota windows via `retrieveUserQuotaSummary`, cached per account and exposed as `quotaSummary` in `/account-limits` alongside per-model quota.
 - **[FEAT]** VPS/expose mode: binding beyond loopback refuses to start without a strong API key, key comparison is timing-safe, control endpoints stay loopback-only, and `docs/VPS.md` covers systemd + Caddy TLS deployment.

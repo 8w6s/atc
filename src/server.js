@@ -1060,7 +1060,42 @@ app.post('/v1/messages/count_tokens', (req, res) => {
  * Anthropic-compatible Messages API
  * POST /v1/messages
  */
+
+/**
+ * Report Google quota windows to Claude Code/Desktop the way Anthropic
+ * does: anthropic-ratelimit-unified-5h/7d utilization headers on every
+ * /v1/messages response, sourced from the cached retrieveUserQuotaSummary
+ * buckets of the current account. Utilization is fraction USED (0..1).
+ */
+function setUnifiedQuotaHeaders(res) {
+    try {
+        const account = accountManager.getCurrentAccount?.();
+        const summary = account?.quota?.summary;
+        if (!Array.isArray(summary)) return;
+        let five = null; let week = null;
+        for (const g of summary) for (const b of g.buckets || []) {
+            if (typeof b.remainingFraction !== 'number') continue;
+            const w = String(b.window || b.bucketId || '').toUpperCase();
+            if (w.includes('WEEK')) { if (!week || b.remainingFraction < week.remainingFraction) week = b; }
+            else if (w.includes('5') || w.includes('FIVE') || w.includes('HOUR')) { if (!five || b.remainingFraction < five.remainingFraction) five = b; }
+        }
+        const put = (prefix, b) => {
+            if (!b) return;
+            const used = Math.min(1, Math.max(0, 1 - b.remainingFraction));
+            res.setHeader(`anthropic-ratelimit-unified-${prefix}-utilization`, used.toFixed(4));
+            res.setHeader(`anthropic-ratelimit-unified-${prefix}-status`, b.remainingFraction <= 0 ? 'rejected' : 'allowed');
+            if (b.resetTime) res.setHeader(`anthropic-ratelimit-unified-${prefix}-reset`, String(Math.floor(new Date(b.resetTime).getTime() / 1000)));
+        };
+        put('5h', five); put('7d', week);
+        if (five || week) {
+            res.setHeader('anthropic-ratelimit-unified-status', (five?.remainingFraction <= 0 || week?.remainingFraction <= 0) ? 'rejected' : 'allowed');
+            res.setHeader('anthropic-ratelimit-unified-representative-claim', five ? 'five_hour' : 'seven_day');
+        }
+    } catch {}
+}
+
 app.post('/v1/messages', async (req, res) => {
+    setUnifiedQuotaHeaders(res);
     const reqStartMs = Date.now();
     let originalRequestedModel = req.body?.model || 'claude-3-5-sonnet-20241022';
     let resolvedModelId = originalRequestedModel;
