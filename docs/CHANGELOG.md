@@ -191,6 +191,7 @@ Detailed code-level history of architectural changes, feature additions/removals
 
 ## [v1.0.2] - 2026-12-31 (Latest)
 
+- **[FIX]** Audit wave 2: home directory resolution uses `os.homedir()` everywhere (Git Bash HOME no longer splits CLI and daemon config on Windows); `/v1/models` drops Claude 3-era IDs and lists the current Opus/Sonnet 5.5 tiers.
 - **[FIX]** Pre-publish audit wave: dashboard presets and editor defaults no longer write mappings to models that left the catalog; Claude thinking respects `thinking.type` and `output_config.effort` instead of a blanket 32000 budget; quota fallbacks anchor on a live model; README/PROJECT-SETUP no longer teach the obsolete own-project/OAuth-client flow.
 - **[FIX]** Model picker arrow keys work: the picker key handler had landed in a different sub-screen's key handler, so ↑/↓ moved the hidden mappings cursor instead of the picker.
 - **[FIX]** Model picker paging also works with Tab / Shift+Tab and Ctrl+D / Ctrl+U for keyboards without PgUp/PgDn.
