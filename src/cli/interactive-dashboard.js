@@ -2585,7 +2585,7 @@ export async function runInteractiveDashboard(options = {}) {
                                     envKey: 'ANTHROPIC_MODEL',
                                     shortLabel: 'Main Model',
                                     defClient: 'claude-sonnet-5-5',
-                                    defBackend: 'gemini-3.8-flash-high',
+                                    defBackend: 'claude-sonnet-5-5-high',
                                     desc: 'Primary interactive model slot (ANTHROPIC_MODEL in ~/.claude/settings.json)'
                                 },
                                 {
@@ -2599,14 +2599,14 @@ export async function runInteractiveDashboard(options = {}) {
                                     envKey: 'ANTHROPIC_DEFAULT_OPUS_MODEL',
                                     shortLabel: 'Opus Tier Slot',
                                     defClient: 'claude-opus-5-5',
-                                    defBackend: 'gemini-3.8-pro',
+                                    defBackend: 'claude-opus-5-5-high',
                                     desc: 'Deep reasoning / architecture tier override (ANTHROPIC_DEFAULT_OPUS_MODEL)'
                                 },
                                 {
                                     envKey: 'ANTHROPIC_DEFAULT_SONNET_MODEL',
                                     shortLabel: 'Sonnet Tier Slot',
                                     defClient: 'claude-sonnet-5-5',
-                                    defBackend: 'gemini-3.8-flash-high',
+                                    defBackend: 'claude-sonnet-5-5-high',
                                     desc: 'Balanced coding tier override (ANTHROPIC_DEFAULT_SONNET_MODEL)'
                                 },
                                 {
@@ -2625,20 +2625,24 @@ export async function runInteractiveDashboard(options = {}) {
                             ]);
 
                             function getBackendCatalog() {
-                                const core = [
-                                    'gemini-3.8-flash-high',
-                                    'gemini-3.8-pro',
-                                    'gemini-2.5-flash',
-                                    'gemini-2.5-pro',
-                                    'gemini-3.1-flash-lite'
-                                ];
-                                const discovered = new Set(core);
-                                for (const acc of accountsData.accounts || []) {
-                                    for (const mId of Object.keys(acc.quota?.models || {})) {
-                                        if (mId && !mId.startsWith('chat_')) discovered.add(mId);
-                                    }
+                                // Cycle through the selected account's own catalog
+                                // (cached by `atc models` / dashboard probes), sorted
+                                // by family then natural name order. Fall back to the
+                                // whole pool, then to current catalog defaults.
+                                const usable = (acc) => Object.keys(acc?.quota?.models || {})
+                                    .filter((mId) => mId && !mId.startsWith('chat_'));
+                                const selected = accountsData.accounts?.[accountsData.activeIndex];
+                                let ids = usable(selected);
+                                if (ids.length === 0) {
+                                    ids = [...new Set((accountsData.accounts || []).flatMap(usable))];
                                 }
-                                return Array.from(discovered);
+                                if (ids.length === 0) {
+                                    ids = ['claude-opus-5-5-high', 'claude-sonnet-5-5-high', 'gemini-3.1-flash-lite'];
+                                }
+                                const familyRank = (id) => id.startsWith('claude') ? 0 : id.startsWith('gemini') ? 1 : 2;
+                                return ids.sort((a, b) =>
+                                    familyRank(a) - familyRank(b) ||
+                                    a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
                             }
 
                             let tabIdx = 0;
