@@ -499,6 +499,10 @@ export async function loginAccount(options = {}) {
     } finally {
         if (keyListener) {
             process.stdin.removeListener('keypress', keyListener);
+            // Raw-mode stdin stays resumed and keeps the event loop alive,
+            // so `atc login` never exited after a successful link.
+            if (process.stdin.isTTY) process.stdin.setRawMode(false);
+            process.stdin.pause();
         }
     }
 }
