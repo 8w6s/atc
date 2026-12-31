@@ -318,6 +318,15 @@ export async function* streamSSEResponse(response, originalModel, streamState = 
 
     // Google Search grounding -> Anthropic web_search blocks (streaming)
     const gChunks = (groundingMetadata?.groundingChunks || []).filter((c) => c.web?.uri);
+    // Resolve vertexaisearch redirect URLs to the real source URLs.
+    await Promise.all(gChunks.map(async (c) => {
+        if (!c.web.uri.includes('vertexaisearch.cloud.google.com')) return;
+        try {
+            const r = await fetch(c.web.uri, { redirect: 'manual', signal: AbortSignal.timeout(5000) });
+            const loc = r.headers.get('location');
+            if (loc) c.web.uri = loc;
+        } catch {}
+    }));
     if (gChunks.length) {
         if (currentBlockType !== null) blockIndex++;
         const srvId = `srvtoolu_${Math.random().toString(36).slice(2, 14)}`;
