@@ -2474,6 +2474,39 @@ export async function runInteractiveDashboard(options = {}) {
                                 function onKey(str, key) {
                                     if (!key) return;
 
+                                    if (pickerState) {
+                                        const models = pickerState.models.filter((m) =>
+                                            m.toLowerCase().includes(pickerState.filter.toLowerCase()));
+                                        if (key.name === 'escape') {
+                                            pickerState = null;
+                                            renderScreen();
+                                            return;
+                                        }
+                                        if (key.name === 'return' || key.name === 'enter') {
+                                            const chosen = models[pickerState.idx];
+                                            if (chosen) {
+                                                pickerState.apply(chosen);
+                                                notice = `${pickerState.title} -> [${chosen}]`;
+                                            }
+                                            pickerState = null;
+                                            renderScreen();
+                                            return;
+                                        }
+                                        if (key.name === 'up') pickerState.idx = Math.max(0, pickerState.idx - 1);
+                                        else if (key.name === 'down') pickerState.idx = Math.min(models.length - 1, pickerState.idx + 1);
+                                        else if (key.name === 'pageup') pickerState.idx = Math.max(0, pickerState.idx - 14);
+                                        else if (key.name === 'pagedown') pickerState.idx = Math.min(models.length - 1, pickerState.idx + 14);
+                                        else if (key.name === 'home') pickerState.idx = 0;
+                                        else if (key.name === 'end') pickerState.idx = Math.max(0, models.length - 1);
+                                        else if (key.name === 'backspace') { pickerState.filter = pickerState.filter.slice(0, -1); pickerState.idx = 0; }
+                                        else if (str && str.length === 1 && !key.ctrl && !key.meta && /[a-zA-Z0-9._-]/.test(str)) {
+                                            pickerState.filter += str;
+                                            pickerState.idx = 0;
+                                        } else return;
+                                        renderScreen();
+                                        return;
+                                    }
+
                                     if (isEditingProj) {
                                         if (key.name === 'escape') {
                                             isEditingProj = false;
@@ -2654,6 +2687,8 @@ export async function runInteractiveDashboard(options = {}) {
                              * step: 'client' | 'backend'
                              */
                             let editState = null;
+                            // Separate exact-model picker opened with Enter on a slot/alias.
+                            let pickerState = null;
 
                             function getCustomAliasEntries() {
                                 const mm = config.modelMapping || {};
@@ -2787,6 +2822,35 @@ export async function runInteractiveDashboard(options = {}) {
                             }
 
                             function renderScreen() {
+                                if (pickerState) {
+                                    const models = pickerState.models.filter((m) =>
+                                        m.toLowerCase().includes(pickerState.filter.toLowerCase()));
+                                    pickerState.idx = Math.max(0, Math.min(pickerState.idx, models.length - 1));
+                                    const page = 14;
+                                    const winStart = Math.max(0, Math.min(
+                                        pickerState.idx - Math.floor(page / 2),
+                                        Math.max(0, models.length - page)));
+                                    let out = '\x1b[2J\x1b[H';
+                                    out += drawHeaderBox(`Select Backend Model — ${pickerState.title}`, 76);
+                                    const acc = accountsData.accounts?.[accountsData.activeIndex];
+                                    out += `  ${c.textMuted}Catalog of selected account:${c.reset} ${c.bold}${acc?.email || 'pool'}${c.reset}  ${c.textMuted}(${models.length}/${pickerState.models.length} models)${c.reset}${c.clearToEndOfLine}\n`;
+                                    out += `  ${c.textMuted}Filter:${c.reset} ${pickerState.filter ? `\x1b[1;38;5;226m${pickerState.filter}_\x1b[0m` : `${c.textMuted}(type to filter)${c.reset}`}${c.clearToEndOfLine}\n`;
+                                    out += `  \x1b[38;5;238m${'─'.repeat(76)}\x1b[0m${c.clearToEndOfLine}\n`;
+                                    if (models.length === 0) {
+                                        out += `    \x1b[38;5;243mNo model matches the filter.${c.clearToEndOfLine}\n`;
+                                    }
+                                    for (let v = winStart; v < Math.min(models.length, winStart + page); v++) {
+                                        const isSel = v === pickerState.idx;
+                                        const isCur = models[v] === pickerState.current;
+                                        const pointer = isSel ? `  \x1b[1;38;5;48m> ` : `  \x1b[38;5;240m· `;
+                                        const name = isSel ? `\x1b[1;38;5;255m${models[v]}\x1b[0m` : `\x1b[38;5;250m${models[v]}\x1b[0m`;
+                                        out += `${pointer}${name}${isCur ? `  \x1b[38;5;120m(current)\x1b[0m` : ''}${c.clearToEndOfLine}\n`;
+                                    }
+                                    out += `  \x1b[38;5;238m${'─'.repeat(76)}\x1b[0m${c.clearToEndOfLine}\n`;
+                                    out += `  ${c.textMuted}[↑↓] Move  ·  [PgUp/PgDn] Page  ·  Type to filter  ·  [Enter] Select exact model  ·  [ESC] Back${c.reset}${c.clearToEndOfLine}${c.clearToEndOfScreen}`;
+                                    process.stdout.write(out);
+                                    return;
+                                }
                                 const rows = buildTabRows();
                                 if (rowIdx >= rows.length) rowIdx = Math.max(0, rows.length - 1);
                                 const curTabId = MM_TABS[tabIdx].id;
@@ -2912,9 +2976,9 @@ export async function runInteractiveDashboard(options = {}) {
                                 if (editState) {
                                     out += `  ${c.textMuted}Type Model ID  ·  [←/→] Cycle Backend (Step 2)  ·  [Enter] Confirm  ·  [ESC] Cancel${c.reset}${c.clearToEndOfLine}${c.clearToEndOfScreen}`;
                                 } else if (curTabId === 'aliases') {
-                                    out += `  ${c.textMuted}[←/→] Switch Tab  ·  [↑↓] Move  ·  [Enter / Space] Cycle Backend  ·  [E] Edit  ·  [N] New  ·  [D] Delete  ·  [ESC] Exit${c.reset}${c.clearToEndOfLine}${c.clearToEndOfScreen}`;
+                                    out += `  ${c.textMuted}[←/→] Switch Tab  ·  [↑↓] Move  ·  [Enter] Pick Model  ·  [E] Edit  ·  [N] New  ·  [D] Delete  ·  [ESC] Exit${c.reset}${c.clearToEndOfLine}${c.clearToEndOfScreen}`;
                                 } else {
-                                    out += `  ${c.textMuted}[←/→] Switch Tab  ·  [↑↓] Move  ·  [Enter / Space] Cycle / Apply  ·  [E] Edit  ·  [ESC] Exit${c.reset}${c.clearToEndOfLine}${c.clearToEndOfScreen}`;
+                                    out += `  ${c.textMuted}[←/→] Switch Tab  ·  [↑↓] Move  ·  [Enter] Pick Model / Apply  ·  [E] Edit  ·  [ESC] Exit${c.reset}${c.clearToEndOfLine}${c.clearToEndOfScreen}`;
                                 }
 
                                 process.stdout.write(out);
@@ -3085,18 +3149,18 @@ export async function runInteractiveDashboard(options = {}) {
                                     if (key.name === 'return' || key.name === 'enter' || key.name === 'space') {
                                         if (!curRow) return;
 
-                                        if (curRow.type === 'slot') {
-                                            const nextBackend = cycleBackendValue(curRow.backendModel, 1);
-                                            saveSlotMapping(curRow.envKey, curRow.clientModel, nextBackend);
-                                            notice = `${curRow.label}: [${curRow.clientModel}] -> [${nextBackend}]`;
-                                            renderScreen();
-                                            return;
-                                        }
-
-                                        if (curRow.type === 'alias') {
-                                            const nextBackend = cycleBackendValue(curRow.backendModel, 1);
-                                            saveCustomAlias(curRow.alias, curRow.alias, nextBackend);
-                                            notice = `Alias [${curRow.alias}] -> [${nextBackend}]`;
+                                        if (curRow.type === 'slot' || curRow.type === 'alias') {
+                                            const models = getBackendCatalog();
+                                            pickerState = {
+                                                title: curRow.type === 'slot' ? curRow.label : `Alias [${curRow.alias}]`,
+                                                models,
+                                                current: curRow.backendModel,
+                                                idx: Math.max(0, models.indexOf(curRow.backendModel)),
+                                                filter: '',
+                                                apply: curRow.type === 'slot'
+                                                    ? (m) => saveSlotMapping(curRow.envKey, curRow.clientModel, m)
+                                                    : (m) => saveCustomAlias(curRow.alias, curRow.alias, m)
+                                            };
                                             renderScreen();
                                             return;
                                         }
