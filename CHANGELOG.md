@@ -56,6 +56,7 @@ All notable changes to the atc proxy and multi-account manager, ordered chronolo
 
 ## [v1.0.2] (Latest)
 
+- **[FIX]** Model picker arrow keys work: the picker key handler had landed in a different sub-screen's key handler, so ↑/↓ moved the hidden mappings cursor instead of the picker.
 - **[FIX]** Model picker paging also works with Tab / Shift+Tab and Ctrl+D / Ctrl+U for keyboards without PgUp/PgDn.
 - **[FEAT]** Dashboard auto-reloads every 10 seconds (accounts, quota, proxy health) without needing Ctrl+R; skipped while a sub-screen is open.
 - **[FEAT]** Enter on a Model Mappings slot or alias opens a dedicated model picker listing the selected account's catalog, with type-to-filter, paging and the current model marked, instead of blindly cycling to the next backend.
