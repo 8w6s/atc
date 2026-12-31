@@ -22,6 +22,7 @@ import { logger } from '../utils/logger.js';
 export async function* streamSSEResponse(response, originalModel, streamState = null) {
     const messageId = `msg_${crypto.randomBytes(16).toString('hex')}`;
     let hasEmittedStart = false;
+    let groundingMetadata = null;
     let blockIndex = 0;
     let currentBlockType = null;
     let currentThinkingSignature = '';
@@ -61,6 +62,7 @@ export async function* streamSSEResponse(response, originalModel, streamState = 
                 }
 
                 const candidates = innerResponse.candidates || [];
+                if (candidates[0]?.groundingMetadata) groundingMetadata = candidates[0].groundingMetadata;
                 const firstCandidate = candidates[0] || {};
                 const content = firstCandidate.content || {};
                 const parts = content.parts || [];
@@ -312,6 +314,19 @@ export async function* streamSSEResponse(response, originalModel, streamState = 
             }
             yield { type: 'content_block_stop', index: blockIndex };
         }
+    }
+
+    // Google Search grounding -> Anthropic web_search blocks (streaming)
+    const gChunks = (groundingMetadata?.groundingChunks || []).filter((c) => c.web?.uri);
+    if (gChunks.length) {
+        if (currentBlockType !== null) blockIndex++;
+        const srvId = `srvtoolu_${Math.random().toString(36).slice(2, 14)}`;
+        yield { type: 'content_block_start', index: blockIndex, content_block: { type: 'server_tool_use', id: srvId, name: 'web_search', input: {} } };
+        yield { type: 'content_block_delta', index: blockIndex, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ query: groundingMetadata.webSearchQueries?.[0] || '' }) } };
+        yield { type: 'content_block_stop', index: blockIndex };
+        blockIndex++;
+        yield { type: 'content_block_start', index: blockIndex, content_block: { type: 'web_search_tool_result', tool_use_id: srvId, content: gChunks.map((c) => ({ type: 'web_search_result', title: c.web.title || c.web.uri, url: c.web.uri, encrypted_content: '', page_age: null })) } };
+        yield { type: 'content_block_stop', index: blockIndex };
     }
 
     // Emit message_delta and message_stop

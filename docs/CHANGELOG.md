@@ -191,6 +191,7 @@ Detailed code-level history of architectural changes, feature additions/removals
 
 ## [v1.0.2] - 2026-12-31 (Latest)
 
+- **[FIX]** Streaming responses now emit `web_search_tool_result` blocks from grounding metadata, so clients show real sources instead of "No results".
 - **[FEAT]** Picking the obscura search backend checks whether Obscura is installed; if not, a dedicated screen offers Install or Cancel (cancel keeps Google grounding).
 - **[FEAT]** Web Search Backend setting: choose Google grounding or native Obscura search (ATC runs the local Obscura headless browser and injects raw sources), or off.
 - **[FEAT]** Native web search: Anthropic's `web_search` server tool is mapped to Google Search grounding, and grounding results return as `web_search_tool_result` blocks, so Claude Code search works through ATC.
