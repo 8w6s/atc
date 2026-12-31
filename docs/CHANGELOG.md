@@ -191,6 +191,7 @@ Detailed code-level history of architectural changes, feature additions/removals
 
 ## [v1.0.2] - 2026-12-31 (Latest)
 
+- **[FEAT]** Real 5-hour/weekly quota windows via `retrieveUserQuotaSummary`, cached per account and exposed as `quotaSummary` in `/account-limits` alongside per-model quota.
 - **[FEAT]** VPS/expose mode: binding beyond loopback refuses to start without a strong API key, key comparison is timing-safe, control endpoints stay loopback-only, and `docs/VPS.md` covers systemd + Caddy TLS deployment.
 - **[FIX]** Dashboard Action/Details text block is separated from the account table by a blank line at the very bottom.
 - **[FEAT]** Engine Settings gains Cloak Mode, Thinking Budget Cap and Dashboard Auto-Reload interval, all wired to real config (`cloakMode`, `thinkingBudgetCap`, `dashboardAutoReloadSec`).

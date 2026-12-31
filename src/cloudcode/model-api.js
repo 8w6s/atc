@@ -426,3 +426,42 @@ export async function isValidModel(modelId, token, projectId = null, accountKey 
         return true;
     }
 }
+
+
+/**
+ * Fetch grouped quota windows (5-hour / weekly) via retrieveUserQuotaSummary.
+ * fetchAvailableModels quotaInfo is per-model pressure only; this endpoint is
+ * the only source of the real window buckets. Returns null on failure so
+ * callers can fall back to per-model quota.
+ */
+export async function fetchQuotaSummary(token, projectId = null, accountKey = null) {
+    const headers = { ...ANTIGRAVITY_HEADERS, 'Authorization': `Bearer ${token}` };
+    const body = projectId ? { project: projectId } : {};
+    for (const endpoint of ANTIGRAVITY_ENDPOINT_FALLBACKS) {
+        try {
+            const response = await throttledFetch(`${endpoint}/v1internal:retrieveUserQuotaSummary`, {
+                method: 'POST', headers, body: JSON.stringify(body), accountKey
+            });
+            if (!response.ok) {
+                logger.warn(`[CloudCode] retrieveUserQuotaSummary error at ${endpoint}: ${response.status}`);
+                if (response.status === 429) return null; // stop, do not fan out
+                continue;
+            }
+            const data = await response.json();
+            const groups = (data.groups || []).map((g) => ({
+                displayName: g.displayName || '',
+                buckets: (g.buckets || []).map((b) => ({
+                    bucketId: b.bucketId || null,
+                    window: b.window || null,
+                    remainingFraction: typeof b.remainingFraction === 'number' ? b.remainingFraction : null,
+                    resetTime: b.resetTime && new Date(b.resetTime).getTime() > 946684800000 ? b.resetTime : null,
+                    displayName: b.displayName || null
+                }))
+            }));
+            return groups.length ? groups : null;
+        } catch (error) {
+            logger.warn(`[CloudCode] retrieveUserQuotaSummary failed at ${endpoint}:`, error.message);
+        }
+    }
+    return null;
+}
