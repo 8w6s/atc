@@ -65,6 +65,8 @@ const DEFAULT_CONFIG = {
     sanitizeClientPrompts: true, // Strip third-party SDK billing/identity markers from system prompts
     cloakMode: 'strip', // systemInstruction sent upstream: 'strip' (Antigravity identity only) | 'neutral' | 'none' | 'legacy'; caller's prompt always rides in the first user turn
     pauseOnVerifyReq: true, // Hold routing to accounts with pending 403 VALIDATION_REQUIRED link
+    thinkingBudgetCap: 0, // Max thinking tokens per request (0 = no cap beyond effort scaling)
+    dashboardAutoReloadSec: 10, // Dashboard auto-reload interval seconds (0 = off)
     upstreamTimeoutSec: 300, // Active upstream stream socket timeout in seconds
     requestThrottlingEnabled: false, // Legacy global pre-request sleep
     requestDelayMs: 200, // Delay in ms when legacy global throttling is enabled

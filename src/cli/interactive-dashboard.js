@@ -858,8 +858,12 @@ export async function runInteractiveDashboard(options = {}) {
     // Auto-reload every 10s so quota/account state stays live without Ctrl+R.
     // Skipped while a sub-screen is open or a refresh is already running.
     let autoReloadBusy = false;
+    let lastAutoReloadAt = Date.now();
     const autoReloadTimer = setInterval(async () => {
+        const intervalSec = config?.dashboardAutoReloadSec ?? 10;
+        if (!intervalSec || Date.now() - lastAutoReloadAt < intervalSec * 1000) return;
         if (isSubScreenActive || autoReloadBusy) return;
+        lastAutoReloadAt = Date.now();
         autoReloadBusy = true;
         try {
             await refreshData();
@@ -868,7 +872,7 @@ export async function runInteractiveDashboard(options = {}) {
         } catch {} finally {
             autoReloadBusy = false;
         }
-    }, 10000);
+    }, 1000);
 
     render();
 
@@ -973,6 +977,9 @@ export async function runInteractiveDashboard(options = {}) {
                     quotaTtlSec: config?.quotaRefreshTtlSec ?? 300,
                     loginTimeoutSec: config?.loginTimeoutSec || 120,
                     debugMode: !!config?.debug,
+                    cloakMode: ['strip','neutral','none','legacy'].includes(config?.cloakMode) ? config.cloakMode : 'strip',
+                    thinkingCap: config?.thinkingBudgetCap ?? 0,
+                    autoReloadSec: config?.dashboardAutoReloadSec ?? 10,
 
                     // Tab 5: UI & Tips Banner
                     showTips: config?.showTips !== false,
@@ -1215,6 +1222,31 @@ export async function runInteractiveDashboard(options = {}) {
                         desc: 'Maximum wait time for Google OAuth browser callback during account login'
                     },
                     {
+                        tab: 'claude', key: 'cloakMode', label: 'Cloak Mode (Identity)', type: 'enum',
+                        choices: [
+                            { val: 'strip', label: 'strip (Antigravity)' },
+                            { val: 'neutral', label: 'neutral' },
+                            { val: 'none', label: 'none' },
+                            { val: 'legacy', label: 'legacy' }
+                        ],
+                        guide: 'strip is safest',
+                        desc: 'systemInstruction identity sent upstream. strip matches the official client; neutral/none may trigger opaque 429s'
+                    },
+                    {
+                        tab: 'claude', key: 'thinkingCap', label: 'Thinking Budget Cap', type: 'num', unit: 'tok',
+                        min: 0, max: 64000, step: 1024, safeMin: 0, safeMax: 32000,
+                        presets: [0, 4096, 8192, 16384, 32000],
+                        guide: '0 = no cap',
+                        desc: 'Hard ceiling on thinking tokens per request, applied after effort scaling'
+                    },
+                    {
+                        tab: 'ui_tips', key: 'autoReloadSec', label: 'Dashboard Auto-Reload', type: 'num', unit: 's',
+                        min: 0, max: 120, step: 5, safeMin: 0, safeMax: 60,
+                        presets: [0, 5, 10, 30, 60],
+                        guide: '0 = off',
+                        desc: 'How often the dashboard silently reloads accounts, quota and proxy health'
+                    },
+                    {
                         tab: 'claude', key: 'debugMode', label: 'Debug Verbose Logging', type: 'bool',
                         onText: 'Enabled', offText: 'Disabled',
                         guide: 'for troubleshooting',
@@ -1320,6 +1352,9 @@ export async function runInteractiveDashboard(options = {}) {
                         state.quotaTtlSec = 300;
                         state.loginTimeoutSec = 120;
                         state.debugMode = false;
+                        state.cloakMode = 'strip';
+                        state.thinkingCap = 0;
+                        state.autoReloadSec = 10;
                     }
                     if (tabId === 'ui_tips' || tabId === 'all') {
                         state.showTips = true;
@@ -1516,7 +1551,10 @@ export async function runInteractiveDashboard(options = {}) {
                         upstreamTimeoutSec: state.streamTimeoutSec,
                         quotaRefreshTtlSec: state.quotaTtlSec,
                         loginTimeoutSec: state.loginTimeoutSec,
-                        debug: state.debugMode
+                        debug: state.debugMode,
+                        cloakMode: state.cloakMode,
+                        thinkingBudgetCap: state.thinkingCap,
+                        dashboardAutoReloadSec: state.autoReloadSec
                     });
 
                     tipsSessionOverride = null;

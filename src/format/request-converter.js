@@ -23,6 +23,7 @@ import {
     clampGeminiThinkingBudget
 } from './thinking-utils.js';
 import { logger } from '../utils/logger.js';
+import { config } from '../config.js';
 
 // Claude Code injects a billing pseudo-header as a system prompt block, e.g.
 // "x-anthropic-billing-header: cc_version=2.1.274.834; cc_entrypoint=sdk-cli;".
@@ -208,7 +209,8 @@ export function convertAnthropicToGoogle(anthropicRequest) {
             } else {
             const effort = anthropicRequest.output_config?.effort;
             const adaptiveBudget = { low: 1024, medium: 4096, high: 8192, xhigh: 16384, max: 32000 }[effort] || 8192;
-            const thinkingBudget = thinking?.budget_tokens || adaptiveBudget;
+            const cap = config?.thinkingBudgetCap > 0 ? config.thinkingBudgetCap : Infinity;
+            const thinkingBudget = Math.min(thinking?.budget_tokens || adaptiveBudget, cap);
             thinkingConfig.thinking_budget = thinkingBudget;
             logger.debug(`[RequestConverter] Claude thinking enabled with budget: ${thinkingBudget}${!thinking?.budget_tokens ? ' (default)' : ''}`);
 
