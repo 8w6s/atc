@@ -159,49 +159,47 @@ export async function getTokenForAccount(account, tokenCache, onInvalid, onSave)
  * @param {Function} [onSave] - Callback to save account changes
  * @returns {Promise<string>} Project ID
  */
-export async function getProjectForAccount(account, token, projectCache, onSave = null) {
-    // The user's own Google Cloud project (required by `atc init`) wins
-    // over any stored/discovered project: it is the one project whose
-    // APIs the user can actually enable, so requests never get stuck on
-    // a stale project answering SERVICE_DISABLED.
-    const configuredProject = (config.customProjectId || '').trim();
-    if (configuredProject) {
-        projectCache.set(account.email, configuredProject);
-        return configuredProject;
-    }
+/**
+ * Which already-known project a request should bill to.
+ *
+ * The account's managed project (from loadCodeAssist/onboarding) is the
+ * only project Google has provisioned for the private Cloud Code API
+ * (cloudcode-pa). A user-owned project from `atc init` has no such
+ * entitlement no matter which public APIs are enabled on it, so forcing
+ * it makes every request die with 403 SERVICE_DISABLED. The configured
+ * project therefore only fills in when nothing managed is known; it is
+ * still passed to discovery as metadata.duetProject.
+ */
+export function pickStoredProject({ cached, managedProjectId, legacyProjectId, configuredProject }) {
+    return cached || managedProjectId || legacyProjectId || configuredProject || null;
+}
 
-    // Check cache first
-    const cached = projectCache.get(account.email);
-    if (cached) {
-        return cached;
-    }
+export async function getProjectForAccount(account, token, projectCache, onSave = null) {
+    const configuredProject = (config.customProjectId || '').trim();
 
     // Parse refresh token to get stored project IDs (aligned with opencode-antigravity-auth)
     const parts = account.refreshToken ? parseRefreshParts(account.refreshToken) : { refreshToken: null, projectId: undefined, managedProjectId: undefined };
 
-    // If we have a managedProjectId in the refresh token, use it
-    if (parts.managedProjectId) {
-        projectCache.set(account.email, parts.managedProjectId);
-        // If subscription is missing/unknown, fetch it now (blocking)
+    const stored = pickStoredProject({
+        cached: projectCache.get(account.email),
+        managedProjectId: parts.managedProjectId,
+        legacyProjectId: account.projectId,
+        // Never bill the configured project while a managed one can be
+        // discovered; it only serves as the last-resort fallback below.
+        configuredProject: null,
+    });
+    if (stored) {
+        projectCache.set(account.email, stored);
         if (!account.subscription || account.subscription.tier === 'unknown') {
             await fetchAndSaveSubscription(token, account, onSave);
         }
-        return parts.managedProjectId;
+        return stored;
     }
 
-    // Legacy: check account.projectId for backward compatibility
-    if (account.projectId) {
-        projectCache.set(account.email, account.projectId);
-        // If subscription is missing/unknown, fetch it now (blocking)
-        if (!account.subscription || account.subscription.tier === 'unknown') {
-            await fetchAndSaveSubscription(token, account, onSave);
-        }
-        return account.projectId;
-    }
-
-    // Discover managed project, passing projectId for metadata.duetProject
+    // Discover managed project, passing the stored or configured project
+    // for metadata.duetProject so onboarding can link the user's project.
     // Reference: opencode-antigravity-auth - discoverProject handles fallback internally
-    const { project, subscription } = await discoverProject(token, parts.projectId, account.email);
+    const { project, subscription } = await discoverProject(token, parts.projectId || configuredProject || undefined, account.email);
 
     // Store managedProjectId back in refresh token (if we got a real project)
     if (project && project !== DEFAULT_PROJECT_ID) {

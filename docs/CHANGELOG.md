@@ -191,6 +191,7 @@ Detailed code-level history of architectural changes, feature additions/removals
 
 ## [v1.0.2] - 2026-12-31 (Latest)
 
+- **[FIX]** Requests no longer bill to the project entered in `atc init`: Google never provisions a user-owned project for the private Cloud Code API, so forcing it made every request fail with 403 SERVICE_DISABLED naming the user's own project. Each account's Google-managed project (loadCodeAssist/onboarding) wins again, matching antigravity-claude-proxy; the init project hosts the OAuth client and is linked as `metadata.duetProject` during discovery.
 ### Cloud Code Compatibility Restoration (PR #1)
 - **Files Added**: `src/format/client-identity.js`, `tests/cloudcode-compat.test.js`
 - **Files Modified**: `src/cloudcode/request-builder.js`, `src/format/content-converter.js`, `src/format/request-converter.js`, `src/format/schema-sanitizer.js`, `src/utils/version-detector.js`, `src/constants.js`, `src/config.js`

@@ -93,8 +93,10 @@ atc init --project <your-project-id>
 ```
 
 or just `atc init` and type the project ID when asked. It is saved as
-`customProjectId` in `~/.config/atc/config.json` and used for every
-account's requests. `ATC_PROJECT_ID` / `GOOGLE_CLOUD_PROJECT`
+`customProjectId` in `~/.config/atc/config.json`. It hosts your OAuth
+client and is linked during account onboarding; requests themselves
+bill to each account's Google-managed project, the only project Google
+provisions for the private Cloud Code API. `ATC_PROJECT_ID` / `GOOGLE_CLOUD_PROJECT`
 environment variables also work for automation.
 
 ## 5. If you still get SERVICE_DISABLED for cloudcode-pa

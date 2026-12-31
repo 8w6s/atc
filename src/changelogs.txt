@@ -1,4 +1,5 @@
-[v0.9.5]
+[- **[FIX]** Requests no longer bill to the project entered in `atc init`: Google never provisions a user-owned project for the private Cloud Code API, so forcing it made every request fail with 403 SERVICE_DISABLED naming the user's own project. Each account's Google-managed project (loadCodeAssist/onboarding) wins again, matching antigravity-claude-proxy; the init project hosts the OAuth client and is linked as `metadata.duetProject` during discovery.
+v0.9.5]
 [NEW] Introduced Pipelined Quota Shift load balancing to rotate accounts proactively after configurable quota steps.
 [NEW] Added dual-horizon quota tracking for both 5-hour rolling limits and 7-day weekly Argon caps.
 [NEW] Added automatic subscription tier detection for [ultra], [pro], [plus], and [free] Google AI plans.

@@ -56,6 +56,7 @@ All notable changes to the atc proxy and multi-account manager, ordered chronolo
 
 ## [v1.0.2] (Latest)
 
+- **[FIX]** Requests no longer bill to the project entered in `atc init`: Google never provisions a user-owned project for the private Cloud Code API, so forcing it made every request fail with 403 SERVICE_DISABLED naming the user's own project. Each account's Google-managed project (loadCodeAssist/onboarding) wins again, matching antigravity-claude-proxy; the init project hosts the OAuth client and is linked as `metadata.duetProject` during discovery.
 - **[FIX]** Restored Cloud Code compatibility with current Claude Code: the caller's system prompt now rides in the first user turn instead of `systemInstruction` (which cloudcode-pa answers with an opaque 429 RESOURCE_EXHAUSTED), `systemInstruction` carries only the Antigravity identity (`cloakMode` / `ANTIGRAVITY_CLOAK_MODE`: strip/neutral/none/legacy), and Claude Code / Anthropic identity strings are scrubbed whole-word from the caller prompt.
 - **[FIX]** `functionResponse.name` now carries the real tool name instead of the synthetic `toolu_*` id, and failed tool results keep `is_error` semantics for Gemini models via the `error` response key.
 - **[FIX]** Tool schema cleaning runs in a single linear pass (enum/constraint hints no longer duplicate once per nesting level) and rejects tool definitions nested more than 128 levels deep.
