@@ -2490,39 +2490,6 @@ export async function runInteractiveDashboard(options = {}) {
                                 function onKey(str, key) {
                                     if (!key) return;
 
-                                    if (pickerState) {
-                                        const models = pickerState.models.filter((m) =>
-                                            m.toLowerCase().includes(pickerState.filter.toLowerCase()));
-                                        if (key.name === 'escape') {
-                                            pickerState = null;
-                                            renderScreen();
-                                            return;
-                                        }
-                                        if (key.name === 'return' || key.name === 'enter') {
-                                            const chosen = models[pickerState.idx];
-                                            if (chosen) {
-                                                pickerState.apply(chosen);
-                                                notice = `${pickerState.title} -> [${chosen}]`;
-                                            }
-                                            pickerState = null;
-                                            renderScreen();
-                                            return;
-                                        }
-                                        if (key.name === 'up') pickerState.idx = Math.max(0, pickerState.idx - 1);
-                                        else if (key.name === 'down') pickerState.idx = Math.min(models.length - 1, pickerState.idx + 1);
-                                        else if (key.name === 'pageup' || (key.ctrl && key.name === 'u') || (key.name === 'tab' && key.shift)) pickerState.idx = Math.max(0, pickerState.idx - 14);
-                                        else if (key.name === 'pagedown' || (key.ctrl && key.name === 'd') || (key.name === 'tab' && !key.shift)) pickerState.idx = Math.min(models.length - 1, pickerState.idx + 14);
-                                        else if (key.name === 'home') pickerState.idx = 0;
-                                        else if (key.name === 'end') pickerState.idx = Math.max(0, models.length - 1);
-                                        else if (key.name === 'backspace') { pickerState.filter = pickerState.filter.slice(0, -1); pickerState.idx = 0; }
-                                        else if (str && str.length === 1 && !key.ctrl && !key.meta && /[a-zA-Z0-9._-]/.test(str)) {
-                                            pickerState.filter += str;
-                                            pickerState.idx = 0;
-                                        } else return;
-                                        renderScreen();
-                                        return;
-                                    }
-
                                     if (isEditingProj) {
                                         if (key.name === 'escape') {
                                             isEditingProj = false;
@@ -3010,6 +2977,39 @@ export async function runInteractiveDashboard(options = {}) {
 
                                 function onKey(str, key) {
                                     if (!key) return;
+
+                                    if (pickerState) {
+                                        const models = pickerState.models.filter((m) =>
+                                            m.toLowerCase().includes(pickerState.filter.toLowerCase()));
+                                        if (key.name === 'escape') {
+                                            pickerState = null;
+                                            renderScreen();
+                                            return;
+                                        }
+                                        if (key.name === 'return' || key.name === 'enter') {
+                                            const chosen = models[pickerState.idx];
+                                            if (chosen) {
+                                                pickerState.apply(chosen);
+                                                notice = `${pickerState.title} -> [${chosen}]`;
+                                            }
+                                            pickerState = null;
+                                            renderScreen();
+                                            return;
+                                        }
+                                        if (key.name === 'up') pickerState.idx = Math.max(0, pickerState.idx - 1);
+                                        else if (key.name === 'down') pickerState.idx = Math.min(models.length - 1, pickerState.idx + 1);
+                                        else if (key.name === 'pageup' || (key.ctrl && key.name === 'u') || (key.name === 'tab' && key.shift)) pickerState.idx = Math.max(0, pickerState.idx - 14);
+                                        else if (key.name === 'pagedown' || (key.ctrl && key.name === 'd') || (key.name === 'tab' && !key.shift)) pickerState.idx = Math.min(models.length - 1, pickerState.idx + 14);
+                                        else if (key.name === 'home') pickerState.idx = 0;
+                                        else if (key.name === 'end') pickerState.idx = Math.max(0, models.length - 1);
+                                        else if (key.name === 'backspace') { pickerState.filter = pickerState.filter.slice(0, -1); pickerState.idx = 0; }
+                                        else if (str && str.length === 1 && !key.ctrl && !key.meta && /[a-zA-Z0-9._-]/.test(str)) {
+                                            pickerState.filter += str;
+                                            pickerState.idx = 0;
+                                        } else return;
+                                        renderScreen();
+                                        return;
+                                    }
 
                                     if (editState) {
                                         if (key.name === 'escape') {
