@@ -2681,7 +2681,7 @@ export async function runInteractiveDashboard(options = {}) {
                                 const list = [];
                                 for (const [alias, raw] of Object.entries(mm)) {
                                     if (STANDARD_SLOT_IDS.has(alias) && slotVals.has(alias)) continue;
-                                    const target = typeof raw === 'object' ? (raw.mapping || 'gemini-3.8-flash-high') : String(raw);
+                                    const target = typeof raw === 'object' ? (raw.mapping || 'claude-sonnet-5-5-high') : String(raw);
                                     list.push({ alias, target });
                                 }
                                 return list;
@@ -2750,22 +2750,22 @@ export async function runInteractiveDashboard(options = {}) {
                                         type: 'preset',
                                         id: 'preset_default',
                                         label: 'Balanced Default Setup',
-                                        summary: 'Sonnet 5.5 → 3.8-Flash-High  ·  Opus 5.5 → 3.8-Pro',
-                                        desc: 'Recommended everyday coding setup: Flash-High for main/sonnet, 3.8-Pro for Opus, Flash-Lite for subagents'
+                                        summary: 'Sonnet 5.5 → 3.8-Sonnet 5.5 High  ·  Opus 5.5 → Opus 5.5 High',
+                                        desc: 'Recommended everyday coding setup: Sonnet 5.5 High for main/sonnet, Opus 5.5 High for Opus, Flash-Lite for subagents'
                                     },
                                     {
                                         type: 'preset',
                                         id: 'preset_flex',
                                         label: 'Flagship Flex Signatures',
-                                        summary: 'Claude 3.7 Sonnet & 3 Opus → 3.8-Pro / Flash-High',
-                                        desc: 'Configures official Claude 3.7 Sonnet, 3.5 Haiku & 3 Opus model IDs backed by Gemini 3.8 Pro and Flash-High'
+                                        summary: 'Claude 3.7 Sonnet & 3 Opus → Opus 5.5 High / Sonnet 5.5 High',
+                                        desc: 'Configures official Claude 3.7 Sonnet, 3.5 Haiku & 3 Opus model IDs backed by Claude Opus 5.5 High and Sonnet 5.5 High'
                                     },
                                     {
                                         type: 'preset',
                                         id: 'preset_pro',
                                         label: 'Deep Reasoning Pro Setup',
-                                        summary: 'Main / Opus / Sonnet → 3.8-Pro  ·  Subagent → Flash-High',
-                                        desc: 'Routes primary, Opus, and Sonnet tiers to Gemini 3.8 Pro for heavy architecture & debugging tasks'
+                                        summary: 'Main / Opus / Sonnet → Opus 5.5 High  ·  Subagent → Sonnet 5.5 High',
+                                        desc: 'Routes primary, Opus, and Sonnet tiers to Claude Opus 5.5 High for heavy architecture & debugging tasks'
                                     },
                                     {
                                         type: 'preset',
@@ -3049,7 +3049,7 @@ export async function runInteractiveDashboard(options = {}) {
                                             }
 
                                             const finalClient = editState.clientBuf.trim();
-                                            const finalBackend = editState.backendBuf.trim() || 'gemini-3.8-flash-high';
+                                            const finalBackend = editState.backendBuf.trim() || 'claude-sonnet-5-5-high';
                                             if (editState.mode === 'edit_slot') {
                                                 saveSlotMapping(editState.envKey, finalClient, finalBackend);
                                                 notice = `Updated ${editState.envKey}: [${finalClient}] -> [${finalBackend}]`;
@@ -3186,7 +3186,7 @@ export async function runInteractiveDashboard(options = {}) {
                                                 mode: 'new_alias',
                                                 step: 'client',
                                                 clientBuf: '',
-                                                backendBuf: 'gemini-3.8-flash-high'
+                                                backendBuf: 'claude-sonnet-5-5-high'
                                             };
                                             const updated = buildTabRows();
                                             rowIdx = Math.max(0, updated.findIndex((r) => r.type === 'new_alias_draft'));
@@ -3205,34 +3205,34 @@ export async function runInteractiveDashboard(options = {}) {
 
                                             const newMm = {
                                                 ...(config.modelMapping || {}),
-                                                'claude-opus-5-5': { mapping: 'gemini-3.8-pro' },
-                                                'claude-sonnet-5-5': { mapping: 'gemini-3.8-flash-high' },
+                                                'claude-opus-5-5': { mapping: 'claude-opus-5-5-high' },
+                                                'claude-sonnet-5-5': { mapping: 'claude-sonnet-5-5-high' },
                                                 'claude-haiku-5-5': { mapping: 'gemini-3.1-flash-lite' }
                                             };
                                             config.modelMapping = newMm;
                                             saveConfig({ modelMapping: newMm });
-                                            notice = 'Applied Balanced Default Setup (Sonnet 5.5 -> Flash-High, Opus 5.5 -> 3.8-Pro)';
+                                            notice = 'Applied Balanced Default Setup (Sonnet 5.5 -> Sonnet 5.5 High, Opus 5.5 -> Opus 5.5 High)';
                                             renderScreen();
                                             return;
                                         }
 
                                         if (curRow.id === 'preset_flex') {
                                             claudeSettings.env = claudeSettings.env || {};
-                                            claudeSettings.env.ANTHROPIC_MODEL = 'claude-3-7-sonnet-20250219';
-                                            claudeSettings.env.CLAUDE_CODE_SUBAGENT_MODEL = 'claude-3-5-haiku-20241022';
-                                            claudeSettings.env.ANTHROPIC_DEFAULT_OPUS_MODEL = 'claude-3-opus-20240229';
-                                            claudeSettings.env.ANTHROPIC_DEFAULT_SONNET_MODEL = 'claude-3-7-sonnet-20250219';
-                                            claudeSettings.env.ANTHROPIC_DEFAULT_HAIKU_MODEL = 'claude-3-5-haiku-20241022';
+                                            claudeSettings.env.ANTHROPIC_MODEL = 'claude-sonnet-5-5';
+                                            claudeSettings.env.CLAUDE_CODE_SUBAGENT_MODEL = 'claude-haiku-5-5';
+                                            claudeSettings.env.ANTHROPIC_DEFAULT_OPUS_MODEL = 'claude-opus-5-5';
+                                            claudeSettings.env.ANTHROPIC_DEFAULT_SONNET_MODEL = 'claude-sonnet-5-5';
+                                            claudeSettings.env.ANTHROPIC_DEFAULT_HAIKU_MODEL = 'claude-haiku-5-5';
                                             writeClaudeSettings(claudeSettings);
 
                                             const newMm = {
                                                 ...(config.modelMapping || {}),
-                                                'claude-3-7-sonnet-20250219': { mapping: 'gemini-3.8-flash-high' },
-                                                'claude-3-5-sonnet-20241022': { mapping: 'gemini-3.8-flash-high' },
-                                                'claude-3-opus-20240229': { mapping: 'gemini-3.8-pro' },
+                                                'claude-3-7-sonnet-20250219': { mapping: 'claude-sonnet-5-5-high' },
+                                                'claude-3-5-sonnet-20241022': { mapping: 'claude-sonnet-5-5-high' },
+                                                'claude-3-opus-20240229': { mapping: 'claude-opus-5-5-high' },
                                                 'claude-3-5-haiku-20241022': { mapping: 'gemini-3.1-flash-lite' },
-                                                'claude-opus-5-5': { mapping: 'gemini-3.8-pro' },
-                                                'claude-sonnet-5-5': { mapping: 'gemini-3.8-flash-high' },
+                                                'claude-opus-5-5': { mapping: 'claude-opus-5-5-high' },
+                                                'claude-sonnet-5-5': { mapping: 'claude-sonnet-5-5-high' },
                                                 'claude-haiku-5-5': { mapping: 'gemini-3.1-flash-lite' }
                                             };
                                             config.modelMapping = newMm;
@@ -3253,13 +3253,13 @@ export async function runInteractiveDashboard(options = {}) {
 
                                             const newMm = {
                                                 ...(config.modelMapping || {}),
-                                                'claude-opus-5-5': { mapping: 'gemini-3.8-pro' },
-                                                'claude-sonnet-5-5': { mapping: 'gemini-3.8-pro' },
-                                                'claude-haiku-5-5': { mapping: 'gemini-3.8-flash-high' }
+                                                'claude-opus-5-5': { mapping: 'claude-opus-5-5-high' },
+                                                'claude-sonnet-5-5': { mapping: 'claude-opus-5-5-high' },
+                                                'claude-haiku-5-5': { mapping: 'claude-sonnet-5-5-high' }
                                             };
                                             config.modelMapping = newMm;
                                             saveConfig({ modelMapping: newMm });
-                                            notice = 'Applied Deep Reasoning Pro Setup (Main/Opus/Sonnet -> Gemini 3.8 Pro)';
+                                            notice = 'Applied Deep Reasoning Pro Setup (Main/Opus/Sonnet -> Claude Opus 5.5 High)';
                                             renderScreen();
                                             return;
                                         }
@@ -3295,7 +3295,7 @@ export async function runInteractiveDashboard(options = {}) {
                                             mode: 'new_alias',
                                             step: 'client',
                                             clientBuf: '',
-                                            backendBuf: 'gemini-3.8-flash-high'
+                                            backendBuf: 'claude-sonnet-5-5-high'
                                         };
                                         const aliasRows = buildTabRows();
                                         rowIdx = Math.max(0, aliasRows.findIndex((r) => r.type === 'new_alias_draft'));
@@ -3350,7 +3350,7 @@ export async function runInteractiveDashboard(options = {}) {
                             const live = liveMap.get(acc.email) || {};
                             const lim = limitsMap.get(acc.email) || {};
                             const tier = (lim.subscription?.tier || acc.subscription?.tier || 'free').toLowerCase();
-                            const high = live.models?.['gemini-3.8-flash-high'] || lim.models?.['gemini-3.8-flash-high'];
+                            const high = live.models?.['claude-sonnet-5-5-high'] || lim.models?.['claude-sonnet-5-5-high'];
                             const quotaScore = Math.round((high?.remainingFraction || 0.5) * 70);
                             const bonus = tierWeight[tier] !== undefined ? tierWeight[tier] : 0;
                             const totalScore = quotaScore + bonus;

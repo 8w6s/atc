@@ -29,7 +29,7 @@ export class SessionStrategy extends BaseStrategy {
 
     #getQuotaFraction(account, modelId) {
         const models = account?.quota?.models || {};
-        const q = (modelId && models[modelId]) || models['gemini-3.8-flash-high'] || Object.values(models)[0];
+        const q = (modelId && models[modelId]) || models['claude-sonnet-5-5-high'] || Object.values(models)[0];
         return typeof q?.remainingFraction === 'number' ? q.remainingFraction : null;
     }
 
