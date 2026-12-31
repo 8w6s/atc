@@ -18,6 +18,7 @@ import { logger } from '../utils/logger.js';
 import { isNetworkError, throttledFetch } from '../utils/helpers.js';
 import { onboardUser, getDefaultTierId } from './onboarding.js';
 import { parseTierId } from '../cloudcode/model-api.js';
+import { config } from '../config.js';
 import { isBanInvalidReason } from '../cloudcode/rate-limit-state.js';
 
 // Track accounts currently fetching subscription to avoid duplicate calls
@@ -159,6 +160,16 @@ export async function getTokenForAccount(account, tokenCache, onInvalid, onSave)
  * @returns {Promise<string>} Project ID
  */
 export async function getProjectForAccount(account, token, projectCache, onSave = null) {
+    // The user's own Google Cloud project (required by `atc init`) wins
+    // over any stored/discovered project: it is the one project whose
+    // APIs the user can actually enable, so requests never get stuck on
+    // a stale project answering SERVICE_DISABLED.
+    const configuredProject = (config.customProjectId || '').trim();
+    if (configuredProject) {
+        projectCache.set(account.email, configuredProject);
+        return configuredProject;
+    }
+
     // Check cache first
     const cached = projectCache.get(account.email);
     if (cached) {
