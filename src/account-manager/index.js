@@ -31,7 +31,8 @@ import {
     getTokenForAccount as fetchToken,
     getProjectForAccount as fetchProject,
     clearProjectCache as clearProject,
-    clearTokenCache as clearToken
+    clearTokenCache as clearToken,
+    invalidateStoredProject
 } from './credentials.js';
 import { createStrategy, getStrategyLabel, DEFAULT_STRATEGY } from './strategies/index.js';
 import { seedModelCacheFromAccounts } from '../cloudcode/model-api.js';
@@ -572,6 +573,16 @@ export class AccountManager {
      */
     clearProjectCache(email = null) {
         clearProject(this.#projectCache, email);
+    }
+
+    /**
+     * Drop the stored project for an account and persist, so the next
+     * getProjectForAccount rediscovers a managed project. Called when
+     * Google answers SERVICE_DISABLED for the stored project.
+     */
+    async invalidateProject(account) {
+        invalidateStoredProject(account, this.#projectCache);
+        await this.saveToDisk().catch(() => {});
     }
 
     /**

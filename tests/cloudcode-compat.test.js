@@ -6,7 +6,8 @@ import { cleanSchema, assertToolSchemaDepth, MAX_TOOL_SCHEMA_DEPTH } from '../sr
 import { scrubClientIdentity } from '../src/format/client-identity.js';
 import { LOAD_CODE_ASSIST_ENDPOINTS, ANTIGRAVITY_SYSTEM_INSTRUCTION } from '../src/constants.js';
 import { resolveUserAgentVersion } from '../src/utils/version-detector.js';
-import { isAccountBanned, isBanInvalidReason, isValidationRequired } from '../src/cloudcode/rate-limit-state.js';
+import { isAccountBanned, isBanInvalidReason, isValidationRequired, isServiceDisabledProject } from '../src/cloudcode/rate-limit-state.js';
+import { invalidateStoredProject } from '../src/account-manager/credentials.js';
 
 const CLAUDE_CODE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude.\nFollow the security testing policy.";
 
@@ -161,4 +162,27 @@ test('compat - generic PERMISSION_DENIED is not a validation checkpoint', () => 
     assert.equal(isValidationRequired('403 VALIDATION_REQUIRED'), true);
     assert.equal(isValidationRequired('{"error":{"status":"PERMISSION_DENIED"}}'), false);
     assert.equal(isValidationRequired('access_denied'), false);
+});
+
+test('compat - SERVICE_DISABLED project 403 is detected, not a ban', () => {
+    const body = '{"error":{"code":403,"message":"Cloud Code Private API has not been used in project 446547648892 before or it is disabled.","status":"PERMISSION_DENIED","details":[{"reason":"SERVICE_DISABLED"}]}}';
+    assert.equal(isServiceDisabledProject(body), true);
+    assert.equal(isAccountBanned(body), false);
+    assert.equal(isServiceDisabledProject('VALIDATION_REQUIRED'), false);
+});
+
+test('compat - invalidateStoredProject drops every stored project id', () => {
+    const account = {
+        email: 'a@example.com',
+        refreshToken: 'refresh-token|446547648892|managed-xyz',
+        projectId: '446547648892',
+        subscription: { tier: 'pro', projectId: '446547648892' }
+    };
+    const cache = new Map([[account.email, '446547648892']]);
+    invalidateStoredProject(account, cache);
+    assert.equal(account.refreshToken, 'refresh-token');
+    assert.equal(account.projectId, null);
+    assert.equal(account.subscription.projectId, null);
+    assert.equal(account.subscription.tier, 'pro');
+    assert.equal(cache.has(account.email), false);
 });

@@ -34,6 +34,7 @@ import {
     isValidationRequired,
     extractVerificationUrl,
     isAccountBanned,
+    isServiceDisabledProject,
     calculateSmartBackoff
 } from './rate-limit-state.js';
 import crypto from 'crypto';
@@ -179,6 +180,7 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
             // Try each endpoint with index-based loop for capacity retry support
             let lastError = null;
             let capacityRetryCount = 0;
+            let projectRediscovered = false;
             let endpointIndex = 0;
 
             while (endpointIndex < ANTIGRAVITY_ENDPOINT_FALLBACKS.length) {
@@ -283,6 +285,18 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                         // through to the next endpoint below, matching
                         // antigravity-claude-proxy — marking the account invalid
                         // for those is how healthy accounts ended up [banned].
+                        // 403 SERVICE_DISABLED: the stored project does not serve
+                        // Cloud Code. Drop it, rediscover the managed project and
+                        // retry once instead of failing every model fallback.
+                        if (response.status === 403 && !projectRediscovered && isServiceDisabledProject(errorText)) {
+                            projectRediscovered = true;
+                            logger.warn(`[CloudCode] SERVICE_DISABLED for stored project of ${account.email}; rediscovering managed project and retrying once`);
+                            await accountManager.invalidateProject(account);
+                            const freshProject = await accountManager.getProjectForAccount(account, token);
+                            payload.project = freshProject;
+                            endpointIndex = 0;
+                            continue;
+                        }
                         if (response.status === 403 && isAccountBanned(errorText)) {
                             logger.error(`[ATC SAFETY SHIELD] 403 ToS ban on ${account.email}: Account suspended / ToS restriction by Google`);
                             accountManager.markInvalid(account.email, 'Account suspended / ToS restriction by Google');

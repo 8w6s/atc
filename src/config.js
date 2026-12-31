@@ -151,6 +151,15 @@ if (!fs.existsSync(CONFIG_DIR)) {
 
 // Load config
 let config = { ...DEFAULT_CONFIG };
+let lastConfigMtimeMs = 0;
+
+function configFileMtimeMs() {
+    try {
+        return fs.statSync(CONFIG_FILE).mtimeMs;
+    } catch {
+        return 0;
+    }
+}
 
 function loadConfig() {
     try {
@@ -177,6 +186,7 @@ function loadConfig() {
             delete config[k];
         }
         Object.assign(config, next);
+        lastConfigMtimeMs = configFileMtimeMs();
     } catch (error) {
         logger.error('[Config] Error loading config:', error);
     }
@@ -217,6 +227,7 @@ export function saveConfig(updates) {
         Object.assign(config, merged);
 
         fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2) + '\n', 'utf8');
+        lastConfigMtimeMs = configFileMtimeMs();
         return true;
     } catch (error) {
         logger.error('[Config] Failed to save config:', error);
@@ -227,6 +238,21 @@ export function saveConfig(updates) {
 export function reloadConfig() {
     loadConfig();
     return config;
+}
+
+/*
+ * Pick up manual edits to ~/.config/atc/config.json (e.g. modelMapping)
+ * without a daemon restart or an explicit /reload call. Cheap stat check;
+ * called at the start of request handlers.
+ */
+export function reloadConfigIfChanged() {
+    const mtimeMs = configFileMtimeMs();
+    if (mtimeMs && mtimeMs !== lastConfigMtimeMs) {
+        loadConfig();
+        logger.info('[Config] Reloaded config.json after external edit');
+        return true;
+    }
+    return false;
 }
 
 export { config, loadConfig };
