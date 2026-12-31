@@ -1087,12 +1087,12 @@ async function flexCommand() {
     } catch {}
   }
   cfg.modelMapping = cfg.modelMapping || {};
-  cfg.modelMapping['claude-3-7-sonnet-20250219'] = 'gemini-3.8-flash-high';
-  cfg.modelMapping['claude-3-5-sonnet-20241022'] = 'gemini-3.8-flash-high';
-  cfg.modelMapping['claude-3-opus-20240229'] = 'gemini-3.8-flash-high';
+  cfg.modelMapping['claude-3-7-sonnet-20250219'] = 'claude-sonnet-5-5-high';
+  cfg.modelMapping['claude-3-5-sonnet-20241022'] = 'claude-sonnet-5-5-high';
+  cfg.modelMapping['claude-3-opus-20240229'] = 'claude-opus-5-5-high';
   cfg.modelMapping['claude-3-5-haiku-20241022'] = 'gemini-3.1-flash-lite';
-  cfg.modelMapping['claude-opus-5-5'] = 'gemini-3.8-flash-high';
-  cfg.modelMapping['claude-sonnet-5-5'] = 'gemini-3.8-flash-high';
+  cfg.modelMapping['claude-opus-5-5'] = 'claude-opus-5-5-high';
+  cfg.modelMapping['claude-sonnet-5-5'] = 'claude-sonnet-5-5-high';
   cfg.modelMapping['claude-haiku-5-5'] = 'gemini-3.1-flash-lite';
   writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf-8');
 
