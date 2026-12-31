@@ -332,9 +332,9 @@ async function ensureProjectConfigured() {
   }
 
   console.log(`\n${c.bold + c.bYellow}Google Cloud project required${c.reset}`);
-  console.log(`atc bills every Cloud Code request to a Google Cloud project.`);
-  console.log(`Enter ${c.bold}your own${c.reset} project ID so you control its APIs; without it`);
-  console.log(`requests die with 403 SERVICE_DISABLED on a project you cannot fix.`);
+  console.log(`atc needs your own Google Cloud project to host its OAuth client.`);
+  console.log(`Enter ${c.bold}your own${c.reset} project ID; requests bill to each account's`);
+  console.log(`Google-managed project, linked to yours during onboarding.`);
   console.log(`${c.gray}No project yet? Create one at https://console.cloud.google.com/projectcreate`);
   console.log(`Project ID is on the console home page, e.g. delta-carving-519413-r8.${c.reset}\n`);
 

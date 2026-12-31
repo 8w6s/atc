@@ -7,7 +7,7 @@ import { scrubClientIdentity } from '../src/format/client-identity.js';
 import { LOAD_CODE_ASSIST_ENDPOINTS, ANTIGRAVITY_SYSTEM_INSTRUCTION } from '../src/constants.js';
 import { resolveUserAgentVersion } from '../src/utils/version-detector.js';
 import { isAccountBanned, isBanInvalidReason, isValidationRequired, isServiceDisabledProject } from '../src/cloudcode/rate-limit-state.js';
-import { invalidateStoredProject } from '../src/account-manager/credentials.js';
+import { invalidateStoredProject, pickStoredProject } from '../src/account-manager/credentials.js';
 
 const CLAUDE_CODE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude.\nFollow the security testing policy.";
 
@@ -198,4 +198,13 @@ test('project - atc init project id validation', () => {
     assert.equal(numeric.ok, true);
     assert.match(numeric.warning, /project number/);
     assert.match(projectSetupUrls('delta-carving-519413-r8').geminiApi, /cloudaicompanion\.googleapis\.com/);
+});
+
+test('project - managed project wins over configured user project', () => {
+    // Regression: forcing the init project billed cloudcode-pa to a
+    // project Google never provisioned for the private API, so every
+    // request died with 403 SERVICE_DISABLED naming the user's project.
+    assert.equal(pickStoredProject({ cached: null, managedProjectId: 'managed-xyz', legacyProjectId: null, configuredProject: 'delta-carving-519413-r8' }), 'managed-xyz');
+    assert.equal(pickStoredProject({ cached: 'cached-1', managedProjectId: 'managed-xyz', legacyProjectId: null, configuredProject: 'delta-carving-519413-r8' }), 'cached-1');
+    assert.equal(pickStoredProject({ cached: null, managedProjectId: null, legacyProjectId: null, configuredProject: null }), null);
 });
