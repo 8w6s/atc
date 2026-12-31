@@ -18,6 +18,7 @@ import { logger } from '../utils/logger.js';
 import { isNetworkError, throttledFetch } from '../utils/helpers.js';
 import { onboardUser, getDefaultTierId } from './onboarding.js';
 import { parseTierId } from '../cloudcode/model-api.js';
+import { isBanInvalidReason } from '../cloudcode/rate-limit-state.js';
 
 // Track accounts currently fetching subscription to avoid duplicate calls
 const subscriptionFetchInProgress = new Set();
@@ -73,11 +74,7 @@ export async function getTokenForAccount(account, tokenCache, onInvalid, onSave)
     if (account.isInvalid) {
         const reason = (account.invalidReason || '').toLowerCase();
         if (
-            reason.includes('tos') ||
-            reason.includes('banned') ||
-            reason.includes('suspended') ||
-            reason.includes('terms of service') ||
-            reason.includes('disabled in this account') ||
+            isBanInvalidReason(reason) ||
             reason.includes('invalid_grant') ||
             reason.includes('revoked') ||
             reason.includes('invalid_client')

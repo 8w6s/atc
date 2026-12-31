@@ -6,6 +6,7 @@ import { cleanSchema, assertToolSchemaDepth, MAX_TOOL_SCHEMA_DEPTH } from '../sr
 import { scrubClientIdentity } from '../src/format/client-identity.js';
 import { LOAD_CODE_ASSIST_ENDPOINTS, ANTIGRAVITY_SYSTEM_INSTRUCTION } from '../src/constants.js';
 import { resolveUserAgentVersion } from '../src/utils/version-detector.js';
+import { isAccountBanned, isBanInvalidReason } from '../src/cloudcode/rate-limit-state.js';
 
 const CLAUDE_CODE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude.\nFollow the security testing policy.";
 
@@ -135,4 +136,23 @@ test('compat - loadCodeAssist tries prod before daily', () => {
 
 test('compat - fallback User-Agent version is current', () => {
     assert.deepEqual(resolveUserAgentVersion({}), { version: '2.32.0', source: 'fallback' });
+});
+
+
+test('compat - only a ToS-disabled account counts as banned', () => {
+    assert.equal(isAccountBanned('This service has been disabled in this account due to a violation of Terms of Service'), true);
+    // Project/service-level and recoverable 403 markers are not account bans
+    assert.equal(isAccountBanned('{"error":{"status":"PERMISSION_DENIED","details":[{"reason":"SERVICE_DISABLED"}]}}'), false);
+    assert.equal(isAccountBanned('terms_of_service'), false);
+    assert.equal(isAccountBanned('policy_violation'), false);
+    assert.equal(isAccountBanned('account_suspended'), false);
+    assert.equal(isAccountBanned('VALIDATION_REQUIRED: verify your account'), false);
+    assert.equal(isAccountBanned(''), false);
+});
+
+test('compat - ban invalid-reason matching is word-boundary', () => {
+    assert.equal(isBanInvalidReason('Account suspended / ToS restriction by Google'), true);
+    assert.equal(isBanInvalidReason('tos_violation'), true);
+    assert.equal(isBanInvalidReason('Token refresh failed: photos quota'), false);
+    assert.equal(isBanInvalidReason(null), false);
 });

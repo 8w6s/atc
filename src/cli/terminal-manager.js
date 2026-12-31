@@ -16,6 +16,7 @@ import {
 import { loadAccounts, saveAccounts } from '../account-manager/storage.js';
 import { getTokenForAccount, getProjectForAccount } from '../account-manager/credentials.js';
 import { fetchAvailableModels } from '../cloudcode/model-api.js';
+import { isBanInvalidReason } from '../cloudcode/rate-limit-state.js';
 import { sleep } from '../utils/helpers.js';
 import { config } from '../config.js';
 
@@ -383,13 +384,7 @@ export async function checkAccounts() {
             continue;
         }
 
-        const reasonLower = (acc.invalidReason || '').toLowerCase();
-        if (acc.isInvalid && (
-            reasonLower.includes('tos') ||
-            reasonLower.includes('banned') ||
-            reasonLower.includes('suspended') ||
-            reasonLower.includes('terms of service')
-        )) {
+        if (acc.isInvalid && isBanInvalidReason(acc.invalidReason)) {
             console.log(`${c.red}SKIPPED (ToS restricted — refresh locked)${c.reset}`);
             continue;
         }
@@ -614,6 +609,52 @@ export async function toggleAccount(target) {
 
     const stateLabel = acc.enabled ? `${c.green}ENABLED${c.reset}` : `${c.yellow}DISABLED${c.reset}`;
     console.log(`\n${c.green}✓${c.reset} Account [${idx + 1}] ${c.bold}${acc.email}${c.reset} is now ${stateLabel}.\n`);
+}
+
+/**
+ * Clear a saved ban/invalid mark so the account can be probed again.
+ *
+ * A [banned] mark locks token refresh, so without this there is no way back
+ * when Google lifts a restriction — or when the mark was a misclassified
+ * project/service-level 403. This only clears atc's local mark; the next
+ * probe/request still has to succeed against Google, and a real ban will
+ * simply be marked again.
+ */
+export async function unbanAccount(target) {
+    const { accounts, settings, activeIndex } = await loadAccounts(ACCOUNT_CONFIG_PATH);
+    if (accounts.length === 0) {
+        console.log(`${c.yellow}No accounts configured.${c.reset}`);
+        return;
+    }
+
+    let idx = -1;
+    const num = parseInt(target, 10);
+    if (!isNaN(num) && num >= 1 && num <= accounts.length) {
+        idx = num - 1;
+    } else if (target) {
+        idx = accounts.findIndex(a => a.email.toLowerCase().includes(target.toLowerCase()));
+    }
+
+    if (idx === -1) {
+        console.error(`${c.red}Error:${c.reset} Could not find account matching "${target}".`);
+        console.log(`Usage: atc unban <number | email>`);
+        return;
+    }
+
+    const acc = accounts[idx];
+    const wasInvalid = Boolean(acc.isInvalid);
+    acc.isInvalid = false;
+    acc.invalidReason = null;
+    acc.invalidAt = null;
+    acc.verifyUrl = null;
+
+    await saveAccounts(ACCOUNT_CONFIG_PATH, accounts, settings, activeIndex);
+
+    const port = getProxyPort();
+    await notifyProxyReload(port);
+
+    console.log(`\n${c.green}✓${c.reset} Cleared ${wasInvalid ? 'ban/invalid mark' : 'state'} for account [${idx + 1}] ${c.bold}${acc.email}${c.reset}.`);
+    console.log(`  ${c.gray}Run "atc check" to probe it against Google; a still-restricted account will be marked again.${c.reset}\n`);
 }
 
 /**
