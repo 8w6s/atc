@@ -973,7 +973,7 @@ async function quotaCommand() {
     const groups = a.quotaSummary || [];
     if (!groups.length) {
       // Fall back to per-model quota so the command always reports numbers.
-      const models = Object.entries(a.models || {}).filter(([, v]) => typeof v?.remainingFraction === 'number');
+      const models = Object.entries(a.limits || a.models || {}).filter(([, v]) => typeof v?.remainingFraction === 'number');
       if (!models.length) { console.log('  quota: not reported yet'); continue; }
       const worst = models.sort((x, y) => x[1].remainingFraction - y[1].remainingFraction)[0];
       console.log(`  lowest model quota: ${worst[0]} ${Math.round(worst[1].remainingFraction * 100)}% remaining${worst[1].resetTime ? ` resets ${new Date(worst[1].resetTime).toLocaleString()}` : ''}`);

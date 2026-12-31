@@ -908,6 +908,7 @@ app.get('/account-limits', async (req, res) => {
                     modelQuotaThresholds: metadata.modelQuotaThresholds || {},
                     // Subscription data (new)
                     subscription: acc.subscription || metadata.subscription || { tier: 'unknown', projectId: null },
+                    quotaSummary: acc.quotaSummary || null,
                     // Quota limits
                     limits: Object.fromEntries(
                         sortedModels.map(modelId => {
