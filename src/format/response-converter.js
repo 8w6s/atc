@@ -25,6 +25,20 @@ export function convertGoogleToAnthropic(googleResponse, model) {
 
     // Convert parts to Anthropic content blocks
     const anthropicContent = [];
+
+    // Google Search grounding -> Anthropic web_search server-tool blocks.
+    const chunks = firstCandidate.groundingMetadata?.groundingChunks || [];
+    if (chunks.length) {
+        const id = `srvtoolu_${crypto.randomBytes(12).toString('hex')}`;
+        anthropicContent.push({ type: 'server_tool_use', id, name: 'web_search', input: { query: firstCandidate.groundingMetadata.webSearchQueries?.[0] || '' } });
+        anthropicContent.push({
+            type: 'web_search_tool_result', tool_use_id: id,
+            content: chunks.filter((c) => c.web?.uri).map((c) => ({
+                type: 'web_search_result', title: c.web.title || c.web.uri, url: c.web.uri,
+                encrypted_content: '', page_age: null
+            }))
+        });
+    }
     let hasToolCalls = false;
 
     for (const part of parts) {
