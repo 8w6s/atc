@@ -63,6 +63,18 @@ export const FALLBACK_ENABLED = isFallbackEnabled;
 const PORT = parseInt(process.env.ATC_PORT, 10) || config?.port || DEFAULT_PORT;
 const HOST = process.env.ATC_HOST || config?.bindHost || '127.0.0.1';
 
+// VPS/expose guard: binding beyond loopback with no key (or the well-known
+// local default) would hand the owner's Google accounts to the internet.
+const isLoopbackHost = ['127.0.0.1', '::1', 'localhost'].includes(HOST);
+if (!isLoopbackHost) {
+    const key = config?.apiKey || '';
+    if (key.length < 16 || key === 'atc-local-key') {
+        console.error(`[Startup] Refusing to bind ${HOST}: set a strong apiKey (16+ chars) in ~/.config/atc/config.json or API_KEY env first. See docs/VPS.md.`);
+        process.exit(1);
+    }
+    logger.warn(`[Startup] Exposed on ${HOST}:${PORT} — put TLS (Caddy/nginx) in front; see docs/VPS.md.`);
+}
+
 if (process.env.ATC_HOST) {
     logger.info(`[Startup] Using ATC_HOST environment variable: ${process.env.ATC_HOST}`);
 }

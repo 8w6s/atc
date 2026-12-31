@@ -56,6 +56,7 @@ All notable changes to the atc proxy and multi-account manager, ordered chronolo
 
 ## [v1.0.2] (Latest)
 
+- **[FEAT]** VPS/expose mode: binding beyond loopback refuses to start without a strong API key, key comparison is timing-safe, control endpoints stay loopback-only, and `docs/VPS.md` covers systemd + Caddy TLS deployment.
 - **[FIX]** Dashboard Action/Details text block is separated from the account table by a blank line at the very bottom.
 - **[FEAT]** Engine Settings gains Cloak Mode, Thinking Budget Cap and Dashboard Auto-Reload interval, all wired to real config (`cloakMode`, `thinkingBudgetCap`, `dashboardAutoReloadSec`).
 - **[FIX]** Audit wave 2: home directory resolution uses `os.homedir()` everywhere (Git Bash HOME no longer splits CLI and daemon config on Windows); `/v1/models` drops Claude 3-era IDs and lists the current Opus/Sonnet 5.5 tiers.

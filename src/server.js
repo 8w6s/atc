@@ -5,6 +5,7 @@
  */
 
 import express from 'express';
+import { timingSafeEqual } from 'crypto';
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -163,7 +164,9 @@ app.use('/v1', (req, res, next) => {
         providedKey = xApiKey;
     }
 
-    if (!providedKey || providedKey !== config.apiKey) {
+    const keyOk = providedKey.length === config.apiKey.length &&
+        timingSafeEqual(Buffer.from(providedKey), Buffer.from(config.apiKey));
+    if (!keyOk) {
         logger.warn(`[API] Unauthorized request from ${req.ip}, invalid API key`);
         return res.status(401).json({
             type: 'error',
@@ -191,7 +194,8 @@ function isAuthorizedControlRequest(req) {
         const authHeader = req.headers['authorization'];
         const xApiKey = req.headers['x-api-key'];
         const provided = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : xApiKey;
-        if (provided === config.apiKey) return true;
+        if (provided && provided.length === config.apiKey.length &&
+            timingSafeEqual(Buffer.from(provided), Buffer.from(config.apiKey))) return true;
     }
     return false;
 }
