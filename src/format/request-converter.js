@@ -257,7 +257,12 @@ export function convertAnthropicToGoogle(anthropicRequest) {
     if (tools && tools.length > 0) {
         // Reject pathological nesting before the recursive schema passes run.
         assertToolSchemaDepth(tools);
-        const functionDeclarations = tools.map((tool, idx) => {
+        // Anthropic's web_search server tool runs inside Anthropic's API;
+        // natively map it to Google Search grounding instead of a function.
+        const isWebSearch = (t) => String(t.type || '').startsWith('web_search') || t.name === 'web_search';
+        const wantsSearch = tools.some(isWebSearch);
+        const clientTools = tools.filter((t) => !isWebSearch(t));
+        const functionDeclarations = clientTools.map((tool, idx) => {
             // Extract name from various possible locations
             const name = tool.name || tool.function?.name || tool.custom?.name || `tool-${idx}`;
 
@@ -288,7 +293,9 @@ export function convertAnthropicToGoogle(anthropicRequest) {
             };
         });
 
-        googleRequest.tools = [{ functionDeclarations }];
+        googleRequest.tools = [];
+        if (functionDeclarations.length) googleRequest.tools.push({ functionDeclarations });
+        if (wantsSearch) googleRequest.tools.push({ googleSearch: {} });
         logger.debug(`[RequestConverter] Tools: ${JSON.stringify(googleRequest.tools).substring(0, 300)}`);
 
         // For Claude models, set functionCallingConfig.mode = "VALIDATED"
