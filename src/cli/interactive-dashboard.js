@@ -1569,11 +1569,17 @@ export async function runInteractiveDashboard(options = {}) {
                         process.stdin.on('keypress', onKey);
                     });
                     if (choice === 'cancel') return false;
-                    process.stdout.write('\nInstalling Obscura...\n');
+                    process.stdout.write('\n[1/3] Downloading and installing Obscura (this can take a minute)...\n');
+                    const progressTimer = setInterval(() => process.stdout.write('.'), 1000);
                     const install = process.platform === 'win32'
                         ? spawnSync('scoop', ['install', 'https://raw.githubusercontent.com/h4ckf0r0day/obscura/main/scoop/obscura.json'], { stdio: 'inherit', shell: true })
                         : spawnSync('sh', ['-c', 'curl -LO https://github.com/h4ckf0r0day/obscura/releases/latest/download/obscura-x86_64-linux.tar.gz && tar xzf obscura-x86_64-linux.tar.gz && sudo mv obscura obscura-worker /usr/local/bin/ 2>/dev/null || mv obscura obscura-worker ~/.local/bin/'], { stdio: 'inherit' });
+                    clearInterval(progressTimer);
+                    process.stdout.write('\n[2/3] Install finished, verifying binary...\n');
                     const recheck = spawnSync('obscura', ['--version'], { encoding: 'utf8' });
+                    process.stdout.write(!recheck.error && recheck.status === 0
+                        ? `[3/3] Obscura ready: ${(recheck.stdout || '').trim()}\n`
+                        : '[3/3] Obscura still not found in PATH; keeping Google grounding.\n');
                     return !recheck.error && recheck.status === 0;
                 }
 
