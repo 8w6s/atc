@@ -135,7 +135,7 @@ export class PipelinedStrategy extends BaseStrategy {
 
     #getQuotaFraction(account, modelId) {
         const models = account.quota?.models || {};
-        const q = models[modelId] || models['gemini-3.8-flash-high'] || Object.values(models)[0];
+        const q = models[modelId] || models['claude-sonnet-5-5-high'] || Object.values(models)[0];
         if (q && typeof q.remainingFraction === 'number') {
             return q.remainingFraction;
         }

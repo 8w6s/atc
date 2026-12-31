@@ -198,9 +198,17 @@ export function convertAnthropicToGoogle(anthropicRequest) {
             };
 
             // Cloud Code API requires thinking_budget to actually produce thinking blocks.
-            // Without it, include_thoughts alone is ignored and Claude falls back to
-            // <thinking> XML tags in text. Default to 32000 when not provided (e.g. adaptive mode).
-            const thinkingBudget = thinking?.budget_tokens || 32000;
+            // Respect the caller's intent: disabled means no thinking, an explicit
+            // budget wins, adaptive scales with output_config.effort. The old
+            // blanket 32000 default made trivial prompts think for minutes.
+            if (thinking?.type === 'disabled') {
+                thinkingConfig.include_thoughts = false;
+                thinkingConfig.thinking_budget = 0;
+                googleRequest.generationConfig.thinkingConfig = thinkingConfig;
+            } else {
+            const effort = anthropicRequest.output_config?.effort;
+            const adaptiveBudget = { low: 1024, medium: 4096, high: 8192, xhigh: 16384, max: 32000 }[effort] || 8192;
+            const thinkingBudget = thinking?.budget_tokens || adaptiveBudget;
             thinkingConfig.thinking_budget = thinkingBudget;
             logger.debug(`[RequestConverter] Claude thinking enabled with budget: ${thinkingBudget}${!thinking?.budget_tokens ? ' (default)' : ''}`);
 
@@ -217,6 +225,7 @@ export function convertAnthropicToGoogle(anthropicRequest) {
             }
 
             googleRequest.generationConfig.thinkingConfig = thinkingConfig;
+            }
         } else if (isGeminiModel) {
             // Gemini thinking config (uses camelCase)
             // For callers that did not explicitly request thinking and asked for small max_tokens,

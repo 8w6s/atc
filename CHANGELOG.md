@@ -56,6 +56,7 @@ All notable changes to the atc proxy and multi-account manager, ordered chronolo
 
 ## [v1.0.2] (Latest)
 
+- **[FIX]** Pre-publish audit wave: dashboard presets and editor defaults no longer write mappings to models that left the catalog; Claude thinking respects `thinking.type` and `output_config.effort` instead of a blanket 32000 budget; quota fallbacks anchor on a live model; README/PROJECT-SETUP no longer teach the obsolete own-project/OAuth-client flow.
 - **[FIX]** Model picker arrow keys work: the picker key handler had landed in a different sub-screen's key handler, so ↑/↓ moved the hidden mappings cursor instead of the picker.
 - **[FIX]** Model picker paging also works with Tab / Shift+Tab and Ctrl+D / Ctrl+U for keyboards without PgUp/PgDn.
 - **[FEAT]** Dashboard auto-reloads every 10 seconds (accounts, quota, proxy health) without needing Ctrl+R; skipped while a sub-screen is open.

@@ -121,7 +121,7 @@ export class CustomStrategy extends BaseStrategy {
     #getFiveFrac(account, modelId) {
         const models = account?.quota?.models;
         if (!models || typeof models !== 'object') return null;
-        const q = (modelId && models[modelId]) || models['gemini-3.8-flash-high'] || Object.values(models)[0];
+        const q = (modelId && models[modelId]) || models['claude-sonnet-5-5-high'] || Object.values(models)[0];
         return typeof q?.remainingFraction === 'number' ? q.remainingFraction : null;
     }
 

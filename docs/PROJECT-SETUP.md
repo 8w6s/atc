@@ -1,4 +1,11 @@
-# Google Cloud project setup (required)
+# Google Cloud project setup (obsolete)
+
+> **Obsolete since v1.0.2.** ATC no longer requires your own Google Cloud
+> project or OAuth client, and creating one causes `403 SERVICE_DISABLED`:
+> Google bills tokens to the OAuth client's project, which has no Cloud Code
+> entitlement. Just run `atc init` and `atc login`. The historical guide
+> below is kept for reference only; do not follow it.
+
 
 `atc` requires **your own Google Cloud project**. `atc init` will not
 finish, and the proxy will not serve requests, until a project ID is

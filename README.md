@@ -71,6 +71,8 @@ The system consists of three decoupled components:
 ```bash
 # Global install
 npm i -g @8w6s/atc
+# If your npm blocks install scripts, allow the native dependency:
+# npm i -g --allow-scripts=better-sqlite3 @8w6s/atc
 
 # Or clone and link locally
 pnpm install --allow-build=better-sqlite3
@@ -81,16 +83,16 @@ npm link --force
 
 Configures `~/.claude/settings.json` and optionally sets up background auto-start on Windows boot.
 
-**A Google Cloud project of your own is required.** Cloud Code requests are
-billed to a project; on a project you do not control, Google answers
-`403 SERVICE_DISABLED` and there is nothing to click to fix it. Enable
-**Gemini for Google Cloud API** (`cloudaicompanion.googleapis.com`) on your
-project first, then pass its Project ID. Full walkthrough:
-[docs/PROJECT-SETUP.md](docs/PROJECT-SETUP.md).
+No Google Cloud project or OAuth client setup is needed. ATC signs in with
+the same public installed-app OAuth client as the official Antigravity
+client, and Google provisions the managed project for your account during
+login. Do **not** create your own OAuth client: Google bills tokens to the
+client's project, and a self-created project has no Cloud Code entitlement,
+which answers `403 SERVICE_DISABLED`.
 
 ```bash
-atc init --project <your-project-id>
-# or run `atc init` and type the project ID when asked (required)
+atc init
+atc login
 ```
 
 ### 3. Launch Dashboard
@@ -208,11 +210,9 @@ Configure proxies via **Settings → Tab 3 (Proxy IP Pool)** in the TUI dashboar
   "env": {
     "ANTHROPIC_BASE_URL": "http://localhost:43128",
     "ANTHROPIC_API_KEY": "atc-local-key",
-    "ANTHROPIC_MODEL": "claude-3-7-sonnet-20250219",
-    "ANTHROPIC_DEFAULT_SONNET": "claude-3-7-sonnet-20250219",
-    "ANTHROPIC_DEFAULT_OPUS": "claude-3-opus-20240229",
-    "ANTHROPIC_DEFAULT_HAIKU": "claude-3-5-haiku-20241022",
-    "CLAUDE_CODE_SUBAGENT": "claude-3-5-haiku-20241022"
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5-high",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5-high",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "gemini-3.1-flash-lite"
   }
 }
 ```
