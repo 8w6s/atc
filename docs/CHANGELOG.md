@@ -191,6 +191,7 @@ Detailed code-level history of architectural changes, feature additions/removals
 
 ## [v1.0.2] - 2026-12-31 (Latest)
 
+- **[FIX]** A stored managed project equal to the init project is now treated as poisoned state and ignored, and discovery no longer passes the init project as `metadata.duetProject` (Google echoed it back as the companion project, so requests kept dying with SERVICE_DISABLED even after the precedence fix). Discovery rejects that companion project and onboards for a real managed project instead.
 - **[FIX]** Requests no longer bill to the project entered in `atc init`: Google never provisions a user-owned project for the private Cloud Code API, so forcing it made every request fail with 403 SERVICE_DISABLED naming the user's own project. Each account's Google-managed project (loadCodeAssist/onboarding) wins again, matching antigravity-claude-proxy; the init project hosts the OAuth client and is linked as `metadata.duetProject` during discovery.
 ### Cloud Code Compatibility Restoration (PR #1)
 - **Files Added**: `src/format/client-identity.js`, `tests/cloudcode-compat.test.js`

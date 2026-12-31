@@ -207,4 +207,6 @@ test('project - managed project wins over configured user project', () => {
     assert.equal(pickStoredProject({ cached: null, managedProjectId: 'managed-xyz', legacyProjectId: null, configuredProject: 'delta-carving-519413-r8' }), 'managed-xyz');
     assert.equal(pickStoredProject({ cached: 'cached-1', managedProjectId: 'managed-xyz', legacyProjectId: null, configuredProject: 'delta-carving-519413-r8' }), 'cached-1');
     assert.equal(pickStoredProject({ cached: null, managedProjectId: null, legacyProjectId: null, configuredProject: null }), null);
+    // Poisoned stored state: managed id saved while init forced the user project.
+    assert.equal(pickStoredProject({ cached: 'delta-carving-519413-r8', managedProjectId: 'delta-carving-519413-r8', legacyProjectId: null, configuredProject: 'delta-carving-519413-r8' }), null);
 });
