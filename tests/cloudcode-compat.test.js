@@ -6,7 +6,7 @@ import { cleanSchema, assertToolSchemaDepth, MAX_TOOL_SCHEMA_DEPTH } from '../sr
 import { scrubClientIdentity } from '../src/format/client-identity.js';
 import { LOAD_CODE_ASSIST_ENDPOINTS, ANTIGRAVITY_SYSTEM_INSTRUCTION } from '../src/constants.js';
 import { resolveUserAgentVersion } from '../src/utils/version-detector.js';
-import { isAccountBanned, isBanInvalidReason } from '../src/cloudcode/rate-limit-state.js';
+import { isAccountBanned, isBanInvalidReason, isValidationRequired } from '../src/cloudcode/rate-limit-state.js';
 
 const CLAUDE_CODE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude.\nFollow the security testing policy.";
 
@@ -155,4 +155,10 @@ test('compat - ban invalid-reason matching is word-boundary', () => {
     assert.equal(isBanInvalidReason('tos_violation'), true);
     assert.equal(isBanInvalidReason('Token refresh failed: photos quota'), false);
     assert.equal(isBanInvalidReason(null), false);
+});
+
+test('compat - generic PERMISSION_DENIED is not a validation checkpoint', () => {
+    assert.equal(isValidationRequired('403 VALIDATION_REQUIRED'), true);
+    assert.equal(isValidationRequired('{"error":{"status":"PERMISSION_DENIED"}}'), false);
+    assert.equal(isValidationRequired('access_denied'), false);
 });

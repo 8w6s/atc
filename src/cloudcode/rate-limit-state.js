@@ -99,21 +99,20 @@ export function isPermanentAuthFailure(errorText) {
 }
 
 /**
- * Detect if 403 error is due to VALIDATION_REQUIRED or PERMISSION_DENIED.
- * These are account-level errors that should trigger account rotation,
- * not just endpoint rotation. The account needs validation (e.g., captcha,
- * terms acceptance) which cannot be resolved by trying different endpoints.
+ * Detect if 403 error is due to VALIDATION_REQUIRED: the account needs
+ * validation (e.g. captcha, terms acceptance), which trying a different
+ * endpoint cannot resolve. Generic PERMISSION_DENIED / ACCESS_DENIED 403s
+ * are deliberately excluded — they are also project/endpoint-level answers
+ * (the same narrow rule antigravity-claude-proxy uses), so those fall
+ * through to the next endpoint instead of marking the account invalid.
  * @param {string} errorText - Error message from API
- * @returns {boolean} True if validation/permission error requiring account rotation
+ * @returns {boolean} True if validation is required for this account
  */
 export function isValidationRequired(errorText) {
     const lower = (errorText || '').toLowerCase();
     return lower.includes('validation_required') ||
         lower.includes('account_disabled') ||
-        lower.includes('user_disabled') ||
-        lower.includes('permission_denied') ||
-        lower.includes('access_denied') ||
-        lower.includes('consumer plan');
+        lower.includes('user_disabled');
 }
 
 /**

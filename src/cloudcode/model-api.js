@@ -119,6 +119,10 @@ export async function fetchAvailableModels(token, projectId = null, accountKey =
     // Include project ID in body for accurate quota info (per Quotio implementation)
     const body = projectId ? { project: projectId } : {};
 
+    // A non-ban 403 can be endpoint-specific (daily vs prod), so it is only
+    // surfaced after every endpoint has answered 403 — antigravity-claude-proxy
+    // likewise keeps trying endpoints and only stops early for a true ban.
+    let deferred403 = null;
     for (const endpoint of ANTIGRAVITY_ENDPOINT_FALLBACKS) {
         try {
             const url = `${endpoint}/v1internal:fetchAvailableModels`;
@@ -140,9 +144,10 @@ export async function fetchAvailableModels(token, projectId = null, accountKey =
                     if (verifyUrl) {
                         const err = new Error(`VALIDATION_REQUIRED: ${errorText}`);
                         err.verifyUrl = verifyUrl;
-                        throw err;
+                        deferred403 = err;
+                    } else if (!deferred403) {
+                        deferred403 = new Error(`ACCOUNT_FORBIDDEN: ${errorText}`);
                     }
-                    throw new Error(`ACCOUNT_FORBIDDEN: ${errorText}`);
                 }
                 continue;
             }
@@ -158,6 +163,7 @@ export async function fetchAvailableModels(token, projectId = null, accountKey =
         }
     }
 
+    if (deferred403) throw deferred403;
     throw new Error('Failed to fetch available models from all endpoints');
 }
 
@@ -230,6 +236,7 @@ export async function getSubscriptionTier(token, accountKey = null) {
         'Authorization': `Bearer ${token}`
     };
 
+    let deferred403 = null;
     for (const endpoint of LOAD_CODE_ASSIST_ENDPOINTS) {
         try {
             const url = `${endpoint}/v1internal:loadCodeAssist`;
@@ -254,9 +261,10 @@ export async function getSubscriptionTier(token, accountKey = null) {
                     if (verifyUrl) {
                         const err = new Error(`VALIDATION_REQUIRED: ${errorText}`);
                         err.verifyUrl = verifyUrl;
-                        throw err;
+                        deferred403 = err;
+                    } else if (!deferred403) {
+                        deferred403 = new Error(`ACCOUNT_FORBIDDEN: ${errorText}`);
                     }
-                    throw new Error(`ACCOUNT_FORBIDDEN: ${errorText}`);
                 }
                 continue;
             }
@@ -324,6 +332,8 @@ export async function getSubscriptionTier(token, accountKey = null) {
             logger.warn(`[CloudCode] loadCodeAssist failed at ${endpoint}:`, error.message);
         }
     }
+
+    if (deferred403) throw deferred403;
 
     // Fallback: return default values if all endpoints fail
     logger.warn('[CloudCode] Failed to detect subscription tier from all endpoints. Defaulting to free.');
