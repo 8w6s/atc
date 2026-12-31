@@ -56,6 +56,7 @@ All notable changes to the atc proxy and multi-account manager, ordered chronolo
 
 ## [v1.0.2] (Latest)
 
+- **[FIX]** Dashboard Model Mappings no longer crashes with `RangeError: Maximum call stack size exceeded`: `getMappingTarget` recursed into the canonical tier key, which contains the same tier word, so an absent mapping looped forever. One alias hop, then the catalog default.
 - **[FEAT]** Claude Code tier mapping now lives in `~/.claude/settings.json`: init/reinit/start write `ANTHROPIC_DEFAULT_OPUS_MODEL` / `SONNET` / `HAIKU` pointing at real catalog models (only when absent, so a user's own mapping wins), uninstall removes ATC's values, and `atc flex` writes the correct variable names instead of the old `ANTHROPIC_DEFAULT_SONNET`-style keys Claude Code ignores.
 - **[FIX]** Default Opus/Sonnet mapping targets a model still in the catalog (`claude-opus-5-5-high` / `claude-sonnet-5-5-high`); the old `gemini-3.8-flash-high` default left the catalog, so Claude Code prompts 404'd on daily and 429'd on prod and retried for a minute. `atc flex` writes the same current targets.
 - **[FIX]** `atc login` exits after linking an account instead of hanging: the ESC/Q key listener left stdin in raw mode and resumed, keeping the event loop alive.

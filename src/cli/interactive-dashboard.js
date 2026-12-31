@@ -293,14 +293,21 @@ function wrapPlainText(text, maxWidth) {
 }
 
 
-function getMappingTarget(mm, modelId) {
+function getMappingTarget(mm, modelId, depth = 0) {
     if (!modelId) return 'none';
     const val = mm[modelId] || mm[modelId.toLowerCase()];
     if (!val) {
-        if (modelId.includes('opus')) return getMappingTarget(mm, 'claude-opus-5-5') || 'gemini-3.8-flash-high';
-        if (modelId.includes('sonnet')) return getMappingTarget(mm, 'claude-sonnet-5-5') || 'gemini-3.8-flash-high';
-        if (modelId.includes('haiku')) return getMappingTarget(mm, 'claude-haiku-5-5') || 'gemini-3.1-flash-lite';
-        return 'gemini-3.8-flash-high';
+        // One alias hop only: the canonical key contains the same tier word,
+        // so recursing unguarded when it is absent overflowed the stack and
+        // crashed the dashboard's Model Mappings screen.
+        if (depth === 0) {
+            if (modelId.includes('opus')) return getMappingTarget(mm, 'claude-opus-5-5', 1);
+            if (modelId.includes('sonnet')) return getMappingTarget(mm, 'claude-sonnet-5-5', 1);
+            if (modelId.includes('haiku')) return getMappingTarget(mm, 'claude-haiku-5-5', 1);
+        }
+        if (modelId.includes('opus')) return 'claude-opus-5-5-high';
+        if (modelId.includes('sonnet')) return 'claude-sonnet-5-5-high';
+        return 'gemini-3.1-flash-lite';
     }
     return typeof val === 'object' ? (val.mapping || 'unknown') : val;
 }
