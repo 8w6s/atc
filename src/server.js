@@ -1141,6 +1141,7 @@ app.post('/v1/messages', async (req, res) => {
                 : (lastUser?.content || []).filter((b) => b.type === 'text').map((b) => b.text).join(' ');
             if (query) {
                 const results = await obscuraSearch(query.slice(0, 300));
+                logger.info(`[Search] obscura backend: ${results.length} result(s) for query`);
                 if (results.length && lastUser) {
                     const block = { type: 'text', text: `\n\n[Web search results via Obscura]\n${results.map((r, i) => `${i + 1}. ${r.title} — ${r.url}`).join('\n')}` };
                     if (typeof lastUser.content === 'string') lastUser.content = [{ type: 'text', text: lastUser.content }, block];

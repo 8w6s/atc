@@ -56,6 +56,7 @@ All notable changes to the atc proxy and multi-account manager, ordered chronolo
 
 ## [v1.0.2] (Latest)
 
+- **[FIX]** Obscura search queries Bing (DuckDuckGo HTML blocks headless fetches) and logs result counts for diagnosis.
 - **[FIX]** Obscura install falls back to downloading the official Windows release zip directly when Scoop is unavailable, and adds it to the user PATH.
 - **[FIX]** Obscura install from Settings shows step progress (download/install, verify, ready) instead of a silent wait.
 - **[FIX]** Streaming responses now emit `web_search_tool_result` blocks from grounding metadata, so clients show real sources instead of "No results".
