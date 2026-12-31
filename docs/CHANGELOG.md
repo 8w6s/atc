@@ -191,6 +191,7 @@ Detailed code-level history of architectural changes, feature additions/removals
 
 ## [v1.0.2] - 2026-12-31 (Latest)
 
+- **[FIX]** Dashboard Action/Details text block is separated from the account table by a blank line at the very bottom.
 - **[FEAT]** Engine Settings gains Cloak Mode, Thinking Budget Cap and Dashboard Auto-Reload interval, all wired to real config (`cloakMode`, `thinkingBudgetCap`, `dashboardAutoReloadSec`).
 - **[FIX]** Audit wave 2: home directory resolution uses `os.homedir()` everywhere (Git Bash HOME no longer splits CLI and daemon config on Windows); `/v1/models` drops Claude 3-era IDs and lists the current Opus/Sonnet 5.5 tiers.
 - **[FIX]** Pre-publish audit wave: dashboard presets and editor defaults no longer write mappings to models that left the catalog; Claude thinking respects `thinking.type` and `output_config.effort` instead of a blanket 32000 budget; quota fallbacks anchor on a live model; README/PROJECT-SETUP no longer teach the obsolete own-project/OAuth-client flow.

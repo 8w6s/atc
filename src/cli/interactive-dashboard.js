@@ -757,6 +757,10 @@ export async function runInteractiveDashboard(options = {}) {
             }
         }
 
+        // Blank separator so the Action/Details text block reads as its own
+        // region pinned at the very bottom, distinct from the account table.
+        buf += `${c.clearToEndOfLine}\n`;
+
         // Fixed bottom Info Bar (1 line)
         if (statusMessage) {
             buf += `${c.statusWarn}ℹ ${statusMessage}${c.reset}${c.clearToEndOfLine}\n`;
