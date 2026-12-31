@@ -854,11 +854,27 @@ export async function runInteractiveDashboard(options = {}) {
 
     let shimmerTimer = setInterval(() => render(), 75);
 
+    // Auto-reload every 10s so quota/account state stays live without Ctrl+R.
+    // Skipped while a sub-screen is open or a refresh is already running.
+    let autoReloadBusy = false;
+    const autoReloadTimer = setInterval(async () => {
+        if (isSubScreenActive || autoReloadBusy) return;
+        autoReloadBusy = true;
+        try {
+            await refreshData();
+            items = getItems();
+            if (!isSubScreenActive) render();
+        } catch {} finally {
+            autoReloadBusy = false;
+        }
+    }, 10000);
+
     render();
 
     return new Promise((resolve) => {
         function cleanupAndExit() {
             if (shimmerTimer) clearInterval(shimmerTimer);
+            clearInterval(autoReloadTimer);
             process.stdout.removeListener('resize', onResize);
             process.stdout.write(c.exitAltScreen + c.enableWrap + c.showCursor);
             if (process.stdin.isTTY) process.stdin.setRawMode(false);

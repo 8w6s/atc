@@ -191,6 +191,7 @@ Detailed code-level history of architectural changes, feature additions/removals
 
 ## [v1.0.2] - 2026-12-31 (Latest)
 
+- **[FEAT]** Dashboard auto-reloads every 10 seconds (accounts, quota, proxy health) without needing Ctrl+R; skipped while a sub-screen is open.
 - **[FEAT]** Enter on a Model Mappings slot or alias opens a dedicated model picker listing the selected account's catalog, with type-to-filter, paging and the current model marked, instead of blindly cycling to the next backend.
 - **[FIX]** Model Mappings backend cycling now walks the selected account's own model catalog (sorted by family and name) instead of a hardcoded list mixed with every account's models; slot defaults point at current catalog models.
 - **[FIX]** `atc models` sorts the catalog by family (Claude, Gemini, then the rest) and natural name order instead of Google's arbitrary return order.
