@@ -969,23 +969,21 @@ async function quotaCommand() {
   }
   const accounts = data.accounts || data || [];
   for (const a of accounts) {
-    console.log(`${a.email} [${a.subscription?.tier || 'unknown'}] ${a.status || ''}`);
+    const parts = [`${a.email} [${a.subscription?.tier || 'unknown'}] ${a.status || ''}`.trim()];
     const groups = a.quotaSummary || [];
-    if (!groups.length) {
-      // Fall back to per-model quota so the command always reports numbers.
-      const models = Object.entries(a.limits || a.models || {}).filter(([, v]) => typeof v?.remainingFraction === 'number');
-      if (!models.length) { console.log('  quota: not reported yet'); continue; }
-      const worst = models.sort((x, y) => x[1].remainingFraction - y[1].remainingFraction)[0];
-      console.log(`  lowest model quota: ${worst[0]} ${Math.round(worst[1].remainingFraction * 100)}% remaining${worst[1].resetTime ? ` resets ${new Date(worst[1].resetTime).toLocaleString()}` : ''}`);
-      continue;
-    }
-    for (const g of groups) {
-      for (const b of g.buckets || []) {
+    if (groups.length) {
+      for (const g of groups) for (const b of g.buckets || []) {
         const pct = typeof b.remainingFraction === 'number' ? Math.round(b.remainingFraction * 100) : '?';
-        const reset = b.resetTime ? ` resets ${new Date(b.resetTime).toLocaleString()}` : '';
-        console.log(`  ${g.displayName || ''} ${b.window || b.bucketId || ''}: ${pct}% remaining${reset}`);
+        parts.push(`${g.displayName || ''} ${b.window || b.bucketId || ''}: ${pct}%${b.resetTime ? ` (resets ${new Date(b.resetTime).toLocaleString()})` : ''}`.trim());
       }
+    } else {
+      const models = Object.entries(a.limits || a.models || {}).filter(([, v]) => typeof v?.remainingFraction === 'number');
+      if (models.length) {
+        const worst = models.sort((x, y) => x[1].remainingFraction - y[1].remainingFraction)[0];
+        parts.push(`lowest: ${worst[0]} ${Math.round(worst[1].remainingFraction * 100)}%${worst[1].resetTime ? ` (resets ${new Date(worst[1].resetTime).toLocaleString()})` : ''}`);
+      } else parts.push('quota: not reported yet');
     }
+    console.log(parts.join(' | '));
   }
 }
 
