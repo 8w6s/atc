@@ -1,6 +1,7 @@
 import readline from 'readline';
 import { existsSync, readFileSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
+import { homedir } from 'os';
 import { ACCOUNT_CONFIG_PATH } from '../constants.js';
 import { loadAccounts, saveAccounts } from '../account-manager/storage.js';
 import { config, saveConfig, reloadConfig } from '../config.js';
@@ -313,7 +314,7 @@ function getMappingTarget(mm, modelId, depth = 0) {
 }
 
 function getClaudeSettingsPath() {
-    const home = process.env.USERPROFILE || process.env.HOME || '';
+    const home = homedir();
     return join(home, '.claude', 'settings.json');
 }
 

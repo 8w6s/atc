@@ -2,6 +2,7 @@
 
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
+import { homedir } from 'os';
 import { readFileSync, writeFileSync, existsSync, unlinkSync, mkdirSync, openSync } from 'fs';
 import { spawn, exec } from 'child_process';
 import { randomUUID } from 'crypto';
@@ -80,7 +81,7 @@ function printBox(contentLines, width = 67) {
 }
 
 // PID & config file locations for background process management
-const CONFIG_DIR = join(process.env.HOME || process.env.USERPROFILE || '', '.config', 'atc');
+const CONFIG_DIR = join(homedir(), '.config', 'atc');
 const PID_FILE = join(CONFIG_DIR, 'server.pid');
 const CONFIG_FILE = join(CONFIG_DIR, 'config.json');
 
@@ -860,7 +861,7 @@ const STARTUP_DIR = join(
   'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup'
 );
 const STARTUP_VBS = join(STARTUP_DIR, 'atc-proxy.vbs');
-const CLAUDE_DIR = join(process.env.HOME || process.env.USERPROFILE || '', '.claude');
+const CLAUDE_DIR = join(homedir(), '.claude');
 const CLAUDE_SETTINGS = join(CLAUDE_DIR, 'settings.json');
 
 function configureClaudeCode(port = getPort(), apiKey = null) {
@@ -1483,7 +1484,7 @@ async function main() {
       const sub = args[1] || 'status';
       const repoRoot = join(__dirname, '..');
       const unitSrc = join(repoRoot, 'deploy', 'systemd', 'atc.service');
-      const unitDir = join(process.env.XDG_CONFIG_HOME || join(process.env.HOME || '', '.config'), 'systemd', 'user');
+      const unitDir = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'systemd', 'user');
       const unitDst = join(unitDir, 'atc.service');
 
       const runSysctl = (ctlArgs) => new Promise((resolve) => {
