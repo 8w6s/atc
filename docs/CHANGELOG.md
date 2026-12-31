@@ -49,7 +49,7 @@ Detailed code-level history of architectural changes, feature additions/removals
 
 ---
 
-## [v1.0.1] - 2026-10-31 (Latest)
+## [v1.0.1] - 2026-10-31
 
 ### Summary of File Inventory Changes (vs. `v1.0.0`)
 
@@ -186,3 +186,22 @@ Detailed code-level history of architectural changes, feature additions/removals
 - **Files Introduced**: `tests/proxy-pool.test.js`, `tests/claude-config.test.js`, `tests/sse-streamer.test.js`, `tests/terminal-box.test.js`
 - **Capabilities**:
   - Integrated Node.js built-in test runner (`node --test tests/*.test.js`) in `package.json` with 14 automated unit tests covering proxy pooling, SSE mapping, ANSI box rendering, and Claude Desktop path discovery.
+
+---
+
+## [v1.0.2] - 2026-12-31 (Latest)
+
+### Cloud Code Compatibility Restoration (PR #1)
+- **Files Added**: `src/format/client-identity.js`, `tests/cloudcode-compat.test.js`
+- **Files Modified**: `src/cloudcode/request-builder.js`, `src/format/content-converter.js`, `src/format/request-converter.js`, `src/format/schema-sanitizer.js`, `src/utils/version-detector.js`, `src/constants.js`, `src/config.js`
+- Caller system prompt moves from `systemInstruction` (opaque 429 RESOURCE_EXHAUSTED from cloudcode-pa) into the first user turn; `systemInstruction` carries only the Antigravity identity, with `cloakMode` / `ANTIGRAVITY_CLOAK_MODE` (strip/neutral/none/legacy). Claude Code / Anthropic identity strings are scrubbed whole-word.
+- `functionResponse.name` carries the real tool name; failed tool results keep `is_error` semantics for Gemini via the `error` key.
+- Tool schema cleaning is a single linear pass with a 128-level nesting guard.
+- `loadCodeAssist` tries prod before daily; fallback Antigravity User-Agent is 2.32.0.
+
+### False-Positive [banned] Fix (PR #2)
+- **Files Modified**: `src/cloudcode/rate-limit-state.js`, `src/cloudcode/message-handler.js`, `src/cloudcode/streaming-handler.js`, `src/cloudcode/model-api.js`, `src/account-manager/credentials.js`, `src/server.js`, `src/cli/terminal-manager.js`, `src/cli/interactive-dashboard.js`, `bin/cli.js`
+- Ban classification is narrow: only Google's ToS-disabled pairing ("has been disabled" + "violation of terms of service") marks [banned] and locks refresh; loose 403 markers (`service_disabled`, `terms_of_service`, `policy_violation`) no longer permanently lock healthy accounts.
+- Generic 403s fall through to the next endpoint instead of marking the account invalid and halting rotation; `isValidationRequired` no longer treats PERMISSION_DENIED/ACCESS_DENIED as a validation checkpoint.
+- New `atc unban <id|email>` command clears a saved ban/invalid mark for re-probing.
+- Verified live 2026-12-31: two accounts previously stuck [banned] with plan [unknown] authenticated OK after unban + check on the fixed build. Test suite: 27/27.

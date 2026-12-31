@@ -26,7 +26,7 @@ All notable changes to the atc proxy and multi-account manager, ordered chronolo
 - **[FIX]** Resolved "--" 5h-Cap and "n/a" Weekly quota display regressions across the TUI dashboard and terminal status view.
 - **[REMOVED]** Removed 15,000+ lines of deprecated WebUI assets (public/, src/webui/) and unused CSS build dependencies.
 
-## [v1.0.1] (Latest)
+## [v1.0.1]
 
 - **[NEW]** Isolated per-account HTTP/1.1 TLS connection pools (src/utils/upstream-transport.js) with jittered burst pacing and hourly request circuit breakers.
 - **[NEW]** Aligned upstream User-Agent, Go-style transport headers, and OAuth metadata with native Antigravity 2.28.2 client behavior while scrubbing third-party client prompt markers.
@@ -54,7 +54,7 @@ All notable changes to the atc proxy and multi-account manager, ordered chronolo
 - **[FIX]** Fixed right border misalignment (|) in Model Mappings and TUI header boxes using strict column padding and Unicode box-drawing glyphs.
 - **[FIX]** Eliminated duplicate action rows in Engine Settings and restored clean, balanced spacing across all categories.
 
-## [Unreleased]
+## [v1.0.2] (Latest)
 
 - **[FIX]** Restored Cloud Code compatibility with current Claude Code: the caller's system prompt now rides in the first user turn instead of `systemInstruction` (which cloudcode-pa answers with an opaque 429 RESOURCE_EXHAUSTED), `systemInstruction` carries only the Antigravity identity (`cloakMode` / `ANTIGRAVITY_CLOAK_MODE`: strip/neutral/none/legacy), and Claude Code / Anthropic identity strings are scrubbed whole-word from the caller prompt.
 - **[FIX]** `functionResponse.name` now carries the real tool name instead of the synthetic `toolu_*` id, and failed tool results keep `is_error` semantics for Gemini models via the `error` response key.

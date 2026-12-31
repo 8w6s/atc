@@ -46,3 +46,12 @@
 [FIX] Fixed Model Mappings ConPTY layer overlap by introducing synchronous alternate buffer flushing and arrow-key tab switching without numeric hotkey clutter.
 [FIX] Fixed right border misalignment (|) in Model Mappings and TUI header boxes using strict column padding and Unicode box-drawing glyphs.
 [FIX] Eliminated duplicate action rows in Engine Settings and restored clean, balanced spacing across all categories.
+
+[v1.0.2]
+[FIX] Restored Cloud Code compatibility with current Claude Code: the caller system prompt now rides in the first user turn instead of systemInstruction (which cloudcode-pa answers with an opaque 429 RESOURCE_EXHAUSTED), systemInstruction carries only the Antigravity identity (cloakMode / ANTIGRAVITY_CLOAK_MODE: strip/neutral/none/legacy), and Claude Code / Anthropic identity strings are scrubbed whole-word from the caller prompt.
+[FIX] functionResponse.name now carries the real tool name instead of the synthetic toolu_* id, and failed tool results keep is_error semantics for Gemini models via the error response key.
+[FIX] Tool schema cleaning runs in a single linear pass (enum/constraint hints no longer duplicate once per nesting level) and rejects tool definitions nested more than 128 levels deep.
+[CHANGED] loadCodeAssist project discovery tries the prod endpoint before daily (better for fresh/unprovisioned accounts), and the fallback Antigravity User-Agent version is 2.32.0 so current models are not hidden on machines without a local Antigravity install.
+[FIX] Ban classification is now narrow: only Google's ToS-disabled pairing ("has been disabled" + "violation of terms of service") marks an account [banned] and locks refresh. Project/service-level 403 markers (service_disabled, terms_of_service, policy_violation) no longer permanently lock accounts that were never banned.
+[NEW] Added "atc unban <id|email>" (also "atc accounts unban") to clear a saved ban/invalid mark so an account can be probed again after Google lifts a restriction.
+[FIX] A generic 403 no longer marks the account invalid or halts rotation: only a true ToS ban or a VALIDATION_REQUIRED checkpoint does. Other 403s (project/endpoint-level PERMISSION_DENIED) fall through to the next endpoint in the message/streaming handlers, fetchAvailableModels and loadCodeAssist.
