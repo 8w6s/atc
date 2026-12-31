@@ -60,7 +60,33 @@ Notes:
   links the license to a project and enables the Gemini for Google
   Cloud API there; that project ID works here too.
 
-## 3. Give the project to atc
+## 3. Create an OAuth client (Desktop app) in the same project
+
+`atc` ships no embedded Google OAuth client, so account login uses
+your own. Without this step login fails with:
+
+```text
+Error: Google OAuth credentials not configured.
+```
+
+1. Consent screen: open
+   `https://console.cloud.google.com/auth/overview?project=<your-project-id>`,
+   **Get started**, app name `atc`, your email, Audience **External**.
+2. **Audience -> Test users -> Add users**: add every Google account
+   you will log into atc. A new External app is in *Testing* status,
+   and only listed test users can sign in.
+3. **Clients -> Create Client**, Application type **Desktop app**
+   (not Web application; Desktop is what allows the loopback redirect
+   atc listens on), name `atc`, **Create**.
+4. Copy the **Client ID** (ends with `.apps.googleusercontent.com`)
+   and **Client secret** (starts with `GOCSPX-`).
+
+`atc init` asks for both and saves them under `oauth` in
+`~/.config/atc/config.json`. For automation, set
+`GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET` instead.
+Never commit the secret to a public repo.
+
+## 4. Give the project to atc
 
 ```powershell
 atc init --project <your-project-id>
@@ -71,7 +97,7 @@ or just `atc init` and type the project ID when asked. It is saved as
 account's requests. `ATC_PROJECT_ID` / `GOOGLE_CLOUD_PROJECT`
 environment variables also work for automation.
 
-## 4. If you still get SERVICE_DISABLED for cloudcode-pa
+## 5. If you still get SERVICE_DISABLED for cloudcode-pa
 
 `cloudcode-pa.googleapis.com` ("Cloud Code Private API") is a
 **private** API. It does not appear in the public API Library, and a

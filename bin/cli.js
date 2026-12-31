@@ -365,6 +365,117 @@ async function ensureProjectConfigured() {
   }
 }
 
+
+/*
+ * Required OAuth client (Desktop app) in the user's own project.
+ *
+ * atc ships no embedded Google OAuth client, so account login needs the
+ * user's own client id/secret. `atc init` walks through creating one
+ * instead of letting login die with "credentials not configured".
+ */
+function readConfiguredOAuth() {
+  const envId = (process.env.GOOGLE_OAUTH_CLIENT_ID || '').trim();
+  const envSecret = (process.env.GOOGLE_OAUTH_CLIENT_SECRET || '').trim();
+  if (envId && envSecret) return { clientId: envId, clientSecret: envSecret, source: 'env' };
+  try {
+    const cfg = JSON.parse(readFileSync(CONFIG_FILE, 'utf-8'));
+    const clientId = (cfg.oauth?.clientId || '').trim();
+    const clientSecret = (cfg.oauth?.clientSecret || '').trim();
+    if (clientId && clientSecret) return { clientId, clientSecret, source: 'config' };
+  } catch {}
+  return null;
+}
+
+function saveConfiguredOAuth(clientId, clientSecret) {
+  ensureConfigDir();
+  let cfg = {};
+  if (existsSync(CONFIG_FILE)) {
+    try { cfg = JSON.parse(readFileSync(CONFIG_FILE, 'utf-8')); } catch { cfg = {}; }
+  }
+  cfg.oauth = { clientId, clientSecret };
+  writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf-8');
+}
+
+function printOAuthSetupGuide(project) {
+  const base = 'https://console.cloud.google.com';
+  const q = project ? `?project=${encodeURIComponent(project)}` : '';
+  console.log(`\n${c.bold + c.bYellow}Google OAuth client required${c.reset}`);
+  console.log(`atc ships no embedded OAuth client. Create one in your project`);
+  console.log(`${project ? `${c.cyan}${project}${c.reset} ` : ''}(one time, about 2 minutes):`);
+  console.log(`  1. Consent screen: ${c.underline}${base}/auth/overview${q}${c.reset}`);
+  console.log(`     Get started -> app name "atc", your email, Audience: ${c.bold}External${c.reset}.`);
+  console.log(`  2. Audience -> Test users -> Add users: add every Google account`);
+  console.log(`     you will log into atc (required while the app is in Testing).`);
+  console.log(`  3. Clients -> Create Client -> Application type: ${c.bold}Desktop app${c.reset},`);
+  console.log(`     name "atc", Create. Copy the Client ID and Client secret.`);
+  console.log(`     ${c.underline}${base}/auth/clients${q}${c.reset}`);
+  console.log(`  ${c.gray}Client ID ends with .apps.googleusercontent.com, secret starts with GOCSPX-.${c.reset}\n`);
+}
+
+async function promptHidden(question) {
+  const readline = await import('readline');
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const originalWrite = rl._writeToOutput.bind(rl);
+  let muted = false;
+  rl._writeToOutput = (str) => {
+    if (!muted) originalWrite(str);
+  };
+  try {
+    const answerPromise = new Promise(r => rl.question(question, r));
+    muted = true;
+    const answer = await answerPromise;
+    process.stdout.write('\n');
+    return answer;
+  } finally {
+    rl.close();
+  }
+}
+
+/**
+ * Returns {clientId, clientSecret} from env/config, or prompts for them
+ * interactively and saves them to config. Null when unavailable in a
+ * non-interactive shell.
+ */
+async function ensureOAuthConfigured(project) {
+  const existing = readConfiguredOAuth();
+  if (existing) {
+    if (existing.source === 'env') saveConfiguredOAuth(existing.clientId, existing.clientSecret);
+    return existing;
+  }
+
+  printOAuthSetupGuide(project);
+
+  if (!process.stdin.isTTY) {
+    console.error(`${c.red}▲ No OAuth client configured and stdin is not interactive.${c.reset}`);
+    console.error(`  Create one (guide above), then set ${c.cyan}GOOGLE_OAUTH_CLIENT_ID${c.reset} /`);
+    console.error(`  ${c.cyan}GOOGLE_OAUTH_CLIENT_SECRET${c.reset} or put "oauth": {"clientId": "...",`);
+    console.error(`  "clientSecret": "..."} in ~/.config/atc/config.json, then re-run.\n`);
+    return null;
+  }
+
+  const readline = await import('readline');
+  while (true) {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    const clientId = (await new Promise(r => rl.question(`${c.bold}OAuth Client ID:${c.reset} `, r))).trim();
+    rl.close();
+    if (!clientId.endsWith('.apps.googleusercontent.com')) {
+      console.log(`${c.red}▲${c.reset} Client ID should end with .apps.googleusercontent.com - copy it from the Desktop app client you created.`);
+      continue;
+    }
+    const clientSecret = (await promptHidden(`${c.bold}OAuth Client secret (hidden):${c.reset} `)).trim();
+    if (!clientSecret) {
+      console.log(`${c.red}▲${c.reset} Client secret is required.`);
+      continue;
+    }
+    if (!clientSecret.startsWith('GOCSPX-')) {
+      console.log(`${c.yellow}▲${c.reset} Secret usually starts with GOCSPX-; saving what you entered anyway.`);
+    }
+    saveConfiguredOAuth(clientId, clientSecret);
+    console.log(`${c.green}✓${c.reset} OAuth client saved to ~/.config/atc/config.json\n`);
+    return { clientId, clientSecret, source: 'prompt' };
+  }
+}
+
 /**
  * Start the server as a background process (or foreground with --log)
  */
@@ -832,6 +943,14 @@ async function initCommand() {
     return;
   }
   console.log(`${c.green}✓${c.reset} Google Cloud project: ${c.cyan}${project}${c.reset}\n`);
+
+  const oauth = await ensureOAuthConfigured(project);
+  if (!oauth) {
+    console.error(`${c.red}▲ atc init aborted: a Google OAuth client is required for account login.${c.reset}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  console.log(`${c.green}✓${c.reset} Google OAuth client configured\n`);
 
   const port = getPort();
 
@@ -1452,6 +1571,10 @@ async function main() {
 
     case 'login':
     case 'add': {
+      const project = await ensureProjectConfigured();
+      if (!project) { process.exitCode = 1; break; }
+      const oauth = await ensureOAuthConfigured(project);
+      if (!oauth) { process.exitCode = 1; break; }
       const noBrowser = args.includes('--no-browser');
       await loginAccount({ noBrowser });
       break;
