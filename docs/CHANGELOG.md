@@ -191,6 +191,7 @@ Detailed code-level history of architectural changes, feature additions/removals
 
 ## [v1.0.2] - 2026-12-31 (Latest)
 
+- **[FEAT]** `atc quota` prints the real quota windows as text, and `atc init` offers to install an `/atc-quota` skill so the agent relays ATC's own numbers verbatim instead of estimating.
 - **[FEAT]** Quota windows are reported to Claude Code/Desktop via `anthropic-ratelimit-unified-5h/7d-*` response headers on `/v1/messages`, so the client's usage display reflects Google quota.
 - **[FEAT]** Dashboard 5h-Cap/Weekly columns now use the real `retrieveUserQuotaSummary` window buckets when available, falling back to per-model quota.
 - **[FEAT]** Real 5-hour/weekly quota windows via `retrieveUserQuotaSummary`, cached per account and exposed as `quotaSummary` in `/account-limits` alongside per-model quota.

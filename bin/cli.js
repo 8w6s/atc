@@ -941,6 +941,47 @@ function isWindowsStartupInstalled() {
   return existsSync(STARTUP_VBS);
 }
 
+
+const ATC_QUOTA_SKILL = `---
+name: atc-quota
+description: Show the current ATC (Antigravity to Claude) account quota windows. Use when the user asks about quota, usage limits, or remaining capacity.
+---
+
+Run \`atc quota\` in the terminal and relay its output to the user exactly as printed. Do not estimate, convert, or invent numbers; ATC is the source of truth.
+`;
+
+function installQuotaSkill() {
+  const dir = join(homedir(), '.claude', 'skills', 'atc-quota');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'SKILL.md'), ATC_QUOTA_SKILL);
+  return join(dir, 'SKILL.md');
+}
+
+async function quotaCommand() {
+  const port = getPort();
+  let data;
+  try {
+    const res = await fetch(`http://localhost:${port}/account-limits?refresh=true`);
+    data = await res.json();
+  } catch {
+    console.log('ATC daemon is not reachable. Start it with: atc start');
+    return;
+  }
+  const accounts = data.accounts || data || [];
+  for (const a of accounts) {
+    console.log(`${a.email} [${a.subscription?.tier || 'unknown'}] ${a.status || ''}`);
+    const groups = a.quotaSummary || [];
+    if (!groups.length) { console.log('  quota windows: not reported yet (open the dashboard once)'); continue; }
+    for (const g of groups) {
+      for (const b of g.buckets || []) {
+        const pct = typeof b.remainingFraction === 'number' ? Math.round(b.remainingFraction * 100) : '?';
+        const reset = b.resetTime ? ` resets ${new Date(b.resetTime).toLocaleString()}` : '';
+        console.log(`  ${g.displayName || ''} ${b.window || b.bucketId || ''}: ${pct}% remaining${reset}`);
+      }
+    }
+  }
+}
+
 async function initCommand() {
   console.log('');
   printBox([`  ▸ ${c.bold + c.bCyan}Initializing atc (Antigravity to Claude)${c.reset}`], 67);
@@ -978,6 +1019,16 @@ async function initCommand() {
       console.log(`${c.green}✓${c.reset} Added atc to Windows Startup (runs silently in background on PC boot).\n`);
     } else {
       console.log(`${c.gray}• Skipped Windows Startup configuration.${c.reset}\n`);
+    }
+  }
+
+  if (process.stdin.isTTY) {
+    const readline = await import('readline');
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    const ans = await new Promise(r => rl.question(`${c.bold}Install the /atc-quota skill so your agent can show quota on request? [Y/n]:${c.reset} `, r));
+    rl.close();
+    if (ans.trim().toLowerCase() !== 'n') {
+      console.log(`${c.green}✓${c.reset} Installed skill: ${installQuotaSkill()}\n`);
     }
   }
 
@@ -1636,6 +1687,10 @@ async function main() {
 
     case 'unban':
       await unbanAccount(args[1]);
+      break;
+
+    case 'quota':
+      await quotaCommand();
       break;
 
     case 'models': {
