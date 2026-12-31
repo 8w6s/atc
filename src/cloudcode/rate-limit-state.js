@@ -170,6 +170,21 @@ export function isAccountBanned(errorText) {
  * ban reason. Word-boundary matching: a bare `includes('tos')` also fires
  * on unrelated reasons that merely contain those letters.
  */
+/*
+ * Whether a 403 says the Cloud Code API is disabled for the project the
+ * request was billed to (SERVICE_DISABLED / "has not been used in project
+ * ... before or it is disabled"). That is a stale/wrong stored project,
+ * not an account ban: the fix is to drop the stored project, rediscover
+ * the managed project and retry once.
+ */
+export function isServiceDisabledProject(errorText) {
+    if (!errorText) return false;
+    const lower = errorText.toLowerCase();
+    return lower.includes('service_disabled') ||
+        lower.includes('has not been used in project') ||
+        lower.includes('cloud code private api');
+}
+
 export function isBanInvalidReason(reason) {
     if (!reason) return false;
     const lower = String(reason).toLowerCase();

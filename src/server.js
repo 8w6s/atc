@@ -10,7 +10,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { sendMessage, sendMessageStream, listModels, getModelQuotas, getSubscriptionTier, isValidModel } from './cloudcode/index.js';
 import { isBanInvalidReason } from './cloudcode/rate-limit-state.js';
-import { config, reloadConfig } from './config.js';
+import { config, reloadConfig, reloadConfigIfChanged } from './config.js';
 import { getPackageVersion, formatDuration, sleep } from './utils/helpers.js';
 import { estimateAnthropicInputTokens } from './utils/token-counter.js';
 import { resetVersionCache } from './utils/version-detector.js';
@@ -959,6 +959,7 @@ app.post('/refresh-token', async (req, res) => {
  */
 app.get('/v1/models', async (req, res) => {
     try {
+        reloadConfigIfChanged();
         await ensureInitialized();
         const { account } = accountManager.selectAccount();
         if (!account) {
@@ -1075,6 +1076,9 @@ app.post('/v1/messages', async (req, res) => {
             top_k,
             temperature
         } = req.body;
+
+        // Pick up manual config.json edits (modelMapping etc.) without restart
+        reloadConfigIfChanged();
 
         // Resolve model mapping if configured
         originalRequestedModel = model;

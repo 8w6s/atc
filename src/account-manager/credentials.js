@@ -403,3 +403,23 @@ export function clearTokenCache(tokenCache, email = null) {
         tokenCache.clear();
     }
 }
+
+/**
+ * Drop every stored project id for an account (cache, refresh-token
+ * segments, legacy projectId, subscription project) so the next
+ * getProjectForAccount rediscovers/onboards a managed project from
+ * scratch. Used when Google answers SERVICE_DISABLED for the stored
+ * project: that project will never serve Cloud Code requests, and
+ * without this the account is stuck on it forever.
+ */
+export function invalidateStoredProject(account, projectCache) {
+    if (projectCache) projectCache.delete(account.email);
+    if (account.refreshToken) {
+        const parts = parseRefreshParts(account.refreshToken);
+        account.refreshToken = parts.refreshToken;
+    }
+    account.projectId = null;
+    if (account.subscription) {
+        account.subscription = { ...account.subscription, projectId: null };
+    }
+}
