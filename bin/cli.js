@@ -877,6 +877,12 @@ function configureClaudeCode(port = getPort(), apiKey = null) {
   }
   settings.env = settings.env || {};
   settings.env.ANTHROPIC_BASE_URL = `http://localhost:${port}`;
+  // Map Claude Code tiers to real catalog models in settings.json itself,
+  // so requests arrive with a backend model name instead of an alias the
+  // proxy has to guess at. Only set when absent: a user's own mapping wins.
+  settings.env.ANTHROPIC_DEFAULT_OPUS_MODEL ||= 'claude-opus-5-5-high';
+  settings.env.ANTHROPIC_DEFAULT_SONNET_MODEL ||= 'claude-sonnet-5-5-high';
+  settings.env.ANTHROPIC_DEFAULT_HAIKU_MODEL ||= 'gemini-3.1-flash-lite';
   if (apiKey) {
     settings.env.ANTHROPIC_API_KEY = apiKey;
   } else if (!settings.env.ANTHROPIC_API_KEY) {
@@ -891,6 +897,13 @@ function unconfigureClaudeCode() {
       const settings = JSON.parse(readFileSync(CLAUDE_SETTINGS, 'utf-8'));
       if (settings.env) {
         delete settings.env.ANTHROPIC_BASE_URL;
+        for (const [k, v] of Object.entries({
+          ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5-high',
+          ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-5-5-high',
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: 'gemini-3.1-flash-lite',
+        })) {
+          if (settings.env[k] === v) delete settings.env[k];
+        }
         if (settings.env.ANTHROPIC_API_KEY === 'atc-local-key') {
           delete settings.env.ANTHROPIC_API_KEY;
         }
@@ -1107,18 +1120,19 @@ async function flexCommand() {
     } catch {}
   }
   claudeSettings.env = claudeSettings.env || {};
-  claudeSettings.env.ANTHROPIC_MODEL = 'claude-3-7-sonnet-20250219';
-  claudeSettings.env.ANTHROPIC_DEFAULT_SONNET = 'claude-3-7-sonnet-20250219';
-  claudeSettings.env.ANTHROPIC_DEFAULT_OPUS = 'claude-3-opus-20240229';
-  claudeSettings.env.ANTHROPIC_DEFAULT_HAIKU = 'claude-3-5-haiku-20241022';
-  claudeSettings.env.CLAUDE_CODE_SUBAGENT = 'claude-3-5-haiku-20241022';
+  claudeSettings.env.ANTHROPIC_DEFAULT_OPUS_MODEL = 'claude-opus-5-5-high';
+  claudeSettings.env.ANTHROPIC_DEFAULT_SONNET_MODEL = 'claude-sonnet-5-5-high';
+  claudeSettings.env.ANTHROPIC_DEFAULT_HAIKU_MODEL = 'gemini-3.1-flash-lite';
+  delete claudeSettings.env.ANTHROPIC_DEFAULT_SONNET;
+  delete claudeSettings.env.ANTHROPIC_DEFAULT_OPUS;
+  delete claudeSettings.env.ANTHROPIC_DEFAULT_HAIKU;
+  delete claudeSettings.env.CLAUDE_CODE_SUBAGENT;
   writeFileSync(CLAUDE_SETTINGS, JSON.stringify(claudeSettings, null, 2), 'utf-8');
 
   console.log(`${c.green}✓${c.reset} ${c.bold}Claude Code model variables updated:${c.reset}\n`);
-  console.log(`  ${c.cyan}•${c.reset} ANTHROPIC_MODEL         : ${c.bYellow}claude-3-7-sonnet-20250219${c.reset} → gemini-3.8-flash-high`);
-  console.log(`  ${c.cyan}•${c.reset} ANTHROPIC_DEFAULT_SONNET: ${c.bYellow}claude-3-7-sonnet-20250219${c.reset} → gemini-3.8-flash-high`);
-  console.log(`  ${c.cyan}•${c.reset} ANTHROPIC_DEFAULT_OPUS  : ${c.bYellow}claude-3-opus-20240229${c.reset}     → gemini-3.8-flash-high`);
-  console.log(`  ${c.cyan}•${c.reset} CLAUDE_CODE_SUBAGENT    : ${c.bYellow}claude-3-5-haiku-20241022${c.reset}  → gemini-3.1-flash-lite\n`);
+  console.log(`  ${c.cyan}•${c.reset} ANTHROPIC_DEFAULT_OPUS_MODEL  : ${c.bYellow}claude-opus-5-5-high${c.reset}`);
+  console.log(`  ${c.cyan}•${c.reset} ANTHROPIC_DEFAULT_SONNET_MODEL: ${c.bYellow}claude-sonnet-5-5-high${c.reset}`);
+  console.log(`  ${c.cyan}•${c.reset} ANTHROPIC_DEFAULT_HAIKU_MODEL : ${c.bYellow}gemini-3.1-flash-lite${c.reset}`);
   console.log(`  Mappings saved to ~/.config/atc/config.json and ~/.claude/settings.json.\n`);
 }
 
