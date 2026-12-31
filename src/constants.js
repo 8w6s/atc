@@ -272,12 +272,24 @@ export function isThinkingModel(modelName) {
 const OAUTH_CALLBACK_PORT = parseInt(process.env.OAUTH_CALLBACK_PORT || '51121', 10);
 const OAUTH_CALLBACK_FALLBACK_PORTS = [51122, 51123, 51124, 51125, 51126];
 
+// Antigravity's own installed-app OAuth client, used as the default so a
+// fresh install can log in and refresh tokens out of the box. This is a
+// public desktop-app client (the same one antigravity-claude-proxy and
+// opencode-antigravity-auth ship), not a user credential: the refresh tokens
+// it mints are bound to each user's Google account. A user-owned client
+// cannot substitute: Google bills tokens to the client's project, which
+// has no cloudcode-pa entitlement, so every request dies with 403
+// SERVICE_DISABLED. The "oauth" block in config.json is therefore ignored;
+// only GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_CLIENT_SECRET override.
+const DEFAULT_OAUTH_CLIENT_ID = '1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com';
+const DEFAULT_OAUTH_CLIENT_SECRET = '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';
+
 export const OAUTH_CONFIG = {
     get clientId() {
-        return process.env.GOOGLE_OAUTH_CLIENT_ID || config?.oauth?.clientId || '';
+        return process.env.GOOGLE_OAUTH_CLIENT_ID || DEFAULT_OAUTH_CLIENT_ID;
     },
     get clientSecret() {
-        return process.env.GOOGLE_OAUTH_CLIENT_SECRET || config?.oauth?.clientSecret || '';
+        return process.env.GOOGLE_OAUTH_CLIENT_SECRET || DEFAULT_OAUTH_CLIENT_SECRET;
     },
     authUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
     tokenUrl: 'https://oauth2.googleapis.com/token',

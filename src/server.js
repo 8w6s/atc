@@ -1080,15 +1080,6 @@ app.post('/v1/messages', async (req, res) => {
         // Pick up manual config.json edits (modelMapping etc.) without restart
         reloadConfigIfChanged();
 
-        if (!(config.customProjectId || '').trim()) {
-            return res.status(503).json({
-                type: 'error',
-                error: {
-                    type: 'api_error',
-                    message: 'atc requires your own Google Cloud project. Run "atc init --project <your-project-id>" and enable cloudaicompanion.googleapis.com on that project (see docs/PROJECT-SETUP.md).'
-                }
-            });
-        }
 
         // Resolve model mapping if configured
         originalRequestedModel = model;
