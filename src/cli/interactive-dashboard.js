@@ -1571,9 +1571,25 @@ export async function runInteractiveDashboard(options = {}) {
                     if (choice === 'cancel') return false;
                     process.stdout.write('\n[1/3] Downloading and installing Obscura (this can take a minute)...\n');
                     const progressTimer = setInterval(() => process.stdout.write('.'), 1000);
-                    const install = process.platform === 'win32'
+                    let install = process.platform === 'win32'
                         ? spawnSync('scoop', ['install', 'https://raw.githubusercontent.com/h4ckf0r0day/obscura/main/scoop/obscura.json'], { stdio: 'inherit', shell: true })
                         : spawnSync('sh', ['-c', 'curl -LO https://github.com/h4ckf0r0day/obscura/releases/latest/download/obscura-x86_64-linux.tar.gz && tar xzf obscura-x86_64-linux.tar.gz && sudo mv obscura obscura-worker /usr/local/bin/ 2>/dev/null || mv obscura obscura-worker ~/.local/bin/'], { stdio: 'inherit' });
+                    if (process.platform === 'win32' && spawnSync('obscura', ['--version'], { encoding: 'utf8' }).error) {
+                        process.stdout.write('\nScoop path did not provide obscura; downloading release zip directly...\n');
+                        const ps = [
+                            "$ErrorActionPreference='Stop'",
+                            "$dir = Join-Path $env:USERPROFILE '.local\\bin\\obscura'",
+                            "New-Item -ItemType Directory -Force $dir | Out-Null",
+                            "$zip = Join-Path $env:TEMP 'obscura.zip'",
+                            "Invoke-WebRequest 'https://github.com/h4ckf0r0day/obscura/releases/latest/download/obscura-x86_64-windows.zip' -OutFile $zip",
+                            "Expand-Archive $zip -DestinationPath $dir -Force",
+                            "$p = [Environment]::GetEnvironmentVariable('Path','User')",
+                            'if ($p -notlike "*$dir*") { [Environment]::SetEnvironmentVariable("Path", "$p;$dir", "User") }',
+                            '$env:Path += ";$dir"',
+                        ].join('; ');
+                        install = spawnSync('powershell', ['-NoProfile', '-Command', ps], { stdio: 'inherit' });
+                        process.env.PATH += `;${process.env.USERPROFILE}\\.local\\bin\\obscura`;
+                    }
                     clearInterval(progressTimer);
                     process.stdout.write('\n[2/3] Install finished, verifying binary...\n');
                     const recheck = spawnSync('obscura', ['--version'], { encoding: 'utf8' });
