@@ -1097,11 +1097,11 @@ app.post('/v1/messages', async (req, res) => {
             if (lower.includes('opus')) {
                 const k = Object.keys(modelMapping).find(key => key.toLowerCase().includes('opus'));
                 if (k) mappedTarget = typeof modelMapping[k] === 'string' ? modelMapping[k] : modelMapping[k].mapping;
-                else mappedTarget = 'gemini-3.8-flash-high'; // Sensible fast default for opus
+                else mappedTarget = 'claude-opus-5-5-high'; // Current catalog flagship; gemini-3.8-flash-high left the catalog (404/429)
             } else if (lower.includes('sonnet')) {
                 const k = Object.keys(modelMapping).find(key => key.toLowerCase().includes('sonnet'));
                 if (k) mappedTarget = typeof modelMapping[k] === 'string' ? modelMapping[k] : modelMapping[k].mapping;
-                else mappedTarget = 'gemini-3.8-flash-high';
+                else mappedTarget = 'claude-sonnet-5-5-high';
             } else if (lower.includes('haiku')) {
                 const k = Object.keys(modelMapping).find(key => key.toLowerCase().includes('haiku'));
                 if (k) mappedTarget = typeof modelMapping[k] === 'string' ? modelMapping[k] : modelMapping[k].mapping;
