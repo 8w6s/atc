@@ -4,9 +4,13 @@ import { join } from 'path';
 import { existsSync, readFileSync, openSync, readSync, closeSync } from 'fs';
 import { config } from '../config.js';
 
-const FALLBACK_USER_AGENT_VERSION = process.env.FALLBACK_ANTIGRAVITY_VERSION || '2.28.2';
+// Fallback when no local Antigravity install is detected. The backend gates
+// newer models on the User-Agent version, so keep this in step with the
+// version antigravity-claude-proxy ships (2.32.0 since 2026-11-15); the old
+// 2.28.2 fallback hides current models on machines without Antigravity.
+const FALLBACK_USER_AGENT_VERSION = process.env.FALLBACK_ANTIGRAVITY_VERSION || '2.32.0';
 const MIN_DETECTED_USER_AGENT_VERSION = '2.0.3';
-const FALLBACK_CLIENT_VERSION = process.env.ANTIGRAVITY_CLIENT_VERSION_FALLBACK || '2.28.2';
+const FALLBACK_CLIENT_VERSION = process.env.ANTIGRAVITY_CLIENT_VERSION_FALLBACK || '2.32.0';
 
 /*
  * Known (version -> Piper changelist) pairs verified from official releases.
