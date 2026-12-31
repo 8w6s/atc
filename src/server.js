@@ -9,7 +9,7 @@ import { timingSafeEqual } from 'crypto';
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { sendMessage, sendMessageStream, listModels, getModelQuotas, getSubscriptionTier, isValidModel } from './cloudcode/index.js';
+import { sendMessage, sendMessageStream, listModels, getModelQuotas, fetchQuotaSummary, getSubscriptionTier, isValidModel } from './cloudcode/index.js';
 import { isBanInvalidReason } from './cloudcode/rate-limit-state.js';
 import { config, reloadConfig, reloadConfigIfChanged } from './config.js';
 import { getPackageVersion, formatDuration, sleep } from './utils/helpers.js';
@@ -510,8 +510,10 @@ app.get('/health', async (req, res) => {
                 const token = await accountManager.getTokenForAccount(account);
                 const projectId = account.subscription?.projectId || account.projectId || null;
                 const quotas = await getModelQuotas(token, projectId, account.email);
+                const quotaSummary = await fetchQuotaSummary(token, projectId, account.email);
                 account.quota = {
                     models: quotas,
+                    summary: quotaSummary || account.quota?.summary || null,
                     lastChecked: Date.now()
                 };
                 dirty = true;
@@ -519,7 +521,8 @@ app.get('/health', async (req, res) => {
                 detailedAccounts.push({
                     ...baseInfo,
                     status: isRateLimited ? 'rate-limited' : 'ok',
-                    models: formatQuotaMap(quotas)
+                    models: formatQuotaMap(quotas),
+                    quotaSummary: account.quota.summary
                 });
             } catch (error) {
                 if (error.message?.startsWith('ACCOUNT_BANNED:')) {
@@ -641,6 +644,7 @@ app.get('/account-limits', async (req, res) => {
                         status: account.enabled === false ? 'disabled' : 'ok',
                         subscription: account.subscription || { tier: 'unknown', projectId: null },
                         models: cachedModels || {},
+                        quotaSummary: account.quota?.summary || null,
                         cached: true
                     });
                     continue;
@@ -674,8 +678,10 @@ app.get('/account-limits', async (req, res) => {
                     }
 
                     const quotas = await getModelQuotas(token, projectId, account.email);
+                    const quotaSummary = await fetchQuotaSummary(token, projectId, account.email);
                     account.quota = {
                         models: quotas,
+                        summary: quotaSummary || account.quota?.summary || null,
                         lastChecked: Date.now()
                     };
                     dirty = true;
@@ -684,7 +690,8 @@ app.get('/account-limits', async (req, res) => {
                         email: account.email,
                         status: 'ok',
                         subscription: account.subscription,
-                        models: quotas
+                        models: quotas,
+                        quotaSummary: account.quota.summary
                     });
                 } catch (error) {
                     if (error.message?.startsWith('ACCOUNT_BANNED:')) {
