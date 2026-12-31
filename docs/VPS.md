@@ -73,7 +73,8 @@ atc.example.com {
 ```
 
 Caddy provisions HTTPS automatically. Control endpoints (`/reload`,
-`/account-limits`, stats, shutdown) stay loopback-only even when exposed;
+`/account-limits`, stats, shutdown) reject forwarded requests, so they stay
+unreachable through the reverse proxy;
 only `/v1/*` is reachable remotely, and it requires the API key
 (`Authorization: Bearer <key>` or `x-api-key`).
 
