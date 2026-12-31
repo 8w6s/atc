@@ -56,6 +56,7 @@ All notable changes to the atc proxy and multi-account manager, ordered chronolo
 
 ## [v1.0.2] (Latest)
 
+- **[FEAT]** Dashboard 5h-Cap/Weekly columns now use the real `retrieveUserQuotaSummary` window buckets when available, falling back to per-model quota.
 - **[FEAT]** Real 5-hour/weekly quota windows via `retrieveUserQuotaSummary`, cached per account and exposed as `quotaSummary` in `/account-limits` alongside per-model quota.
 - **[FEAT]** VPS/expose mode: binding beyond loopback refuses to start without a strong API key, key comparison is timing-safe, control endpoints stay loopback-only, and `docs/VPS.md` covers systemd + Caddy TLS deployment.
 - **[FIX]** Dashboard Action/Details text block is separated from the account table by a blank line at the very bottom.
